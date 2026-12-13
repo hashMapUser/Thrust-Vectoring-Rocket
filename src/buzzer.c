@@ -81,6 +81,22 @@ static const Step PAT_LAUNCH_READY[] = {
     { false, 0xFFFF },
 };
 
+/* COUNTDOWN: fast chirps — hold-down test, the igniter fires in seconds. */
+static const Step PAT_COUNTDOWN[] = {
+    { true,  80  },
+    { false, 120 },
+};
+
+/* FAULT: three long tones every ~3 s — armed but not flyable (no-go). */
+static const Step PAT_FAULT[] = {
+    { true,  400  },
+    { false, 150  },
+    { true,  400  },
+    { false, 150  },
+    { true,  400  },
+    { false, 1500 },
+};
+
 /* Silent: off indefinitely */
 static const Step PAT_SILENT[] = {
     { false, 0xFFFF },
@@ -103,6 +119,8 @@ static const Pattern PATTERNS[BUZZ_PATTERN_COUNT] = {
     PAT(PAT_CONT_OPEN),     /* BUZZ_CONT_OPEN     */
     PAT(PAT_LOCATOR),       /* BUZZ_LOCATOR       */
     PAT(PAT_LAUNCH_READY),  /* BUZZ_LAUNCH_READY  */
+    PAT(PAT_COUNTDOWN),     /* BUZZ_COUNTDOWN     */
+    PAT(PAT_FAULT),         /* BUZZ_FAULT         */
 };
 
 /* ------------------------------------------------------------------ */

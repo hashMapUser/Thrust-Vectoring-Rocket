@@ -104,7 +104,9 @@ void pyro_fire_drogue(PyroState *pyro) {
 void pyro_fire_main(PyroState *pyro, float altitude_m) {
     if (!pyro->main_armed)  { Serial.println("[PYRO] Main fire blocked — not armed"); return; }
     if (pyro->main_fired)   { Serial.println("[PYRO] Main already fired"); return; }
-    if (altitude_m < PYRO_MAIN_MIN_ALT_M) {
+    // A floor of 0 means none (single-deploy, see pyro.h) — an altitude
+    // estimate a little below the pad must not hold back the only charge.
+    if (PYRO_MAIN_MIN_ALT_M > 0.0f && altitude_m < PYRO_MAIN_MIN_ALT_M) {
         Serial.print("[PYRO] Main fire blocked — altitude too low: ");
         Serial.println(altitude_m);
         return;

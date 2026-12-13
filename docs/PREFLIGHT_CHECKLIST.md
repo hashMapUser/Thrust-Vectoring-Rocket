@@ -32,12 +32,13 @@ Print this and tick it off. **A box you can't tick is a no-go.** Steps in *itali
 ### Bench simulation — the real flight code with simulated sensors (`pio run -e flight_sim -t upload`)
 Pyro outputs are never driven in this build, but **disconnect the e-match anyway**. The servos move.
 For each scenario:
-1. Open a serial monitor and wait for `[FSM] PAD REST SATISFIED`.
+1. Open a serial monitor, close SW401 and wait for `[FSM] LAUNCH DETECTION ARMED` (30 s after closing it). To test the unarmed failsafe, leave SW401 open instead.
 2. Send the scenario number, then `L`.
 3. Wait for the `SIMULATION REPORT`.
 4. Send `Z` to reboot for the next scenario.
 
-- [ ] 1 Nominal — PASS *(run this one with SW401 closed too)*
+- [ ] 1 Nominal — PASS
+- [ ] 1 Nominal with SW401 **open** — PASS (the unarmed failsafe: `LIFTOFF CONFIRMED WITH SW401 OPEN`)
 - [ ] 2 Heavy — PASS
 - [ ] 3 Weak motor — PASS
 - [ ] 4 Calm descent — PASS (no touchdown called mid-air)
@@ -48,7 +49,9 @@ For each scenario:
 - [ ] Each run's `FLIGHT_XXX.CSV` plots sensibly in `tools/flight_plot.m`.
 - [ ] Flash logging, checked in the serial output during the runs:
   - [ ] Every boot shows `[FLASH] GD25Q128 found`, **not** `JEDEC mismatch`.
-  - [ ] Scenario 1 shows `Flash log recording` at liftoff, then `Wrote N records from flash to FLIGHT_XXX.CSV` at landing.
+  - [ ] Scenario 1 shows `Flash log recording` when SW401 closes, then `Wrote N records from flash to FLIGHT_XXX.CSV` at landing.
+  - [ ] Opening SW401 before launching shows `Flash log paused`, then `SW401 opened — copying the flash log to FLIGHT_XXX.CSV` and `Wrote N records from flash`. Closing it again starts a new log (`Flash log recording, starting 500 records back`).
+  - [ ] *`python tools/flash_dump.py --port COMx` saves the log to a CSV that `flight_plot.m` plots.*
   - [ ] Scenario 8 shows `Flash log continuing after the reset`.
   - [ ] The next boot with an SD card copies that flight from flash, and its CSV covers both sides of the reset.
 
@@ -85,6 +88,7 @@ For each scenario:
 - [ ] Battery connected, power on:
   - [ ] **White LED blinking** — the flight firmware is running.
   - [ ] **No fast red blink.** A fast red blink means an IMU fault: no-go.
+  - [ ] *Set the clock so the SD files are dated: `python tools/set_clock.py --port COMx` shows `[CLOCK] Set to <date and time>`. Do it after this power-on unless the Teensy has a coin cell on VBAT. Not a no-go: undated logs still record.*
   - [ ] Servos centred.
 - [ ] *Serial (optional):*
   - [ ] *`SD ready — this flight will write FLIGHT_0NN.CSV` and `[FLASH] GD25Q128 found`.*
@@ -92,27 +96,31 @@ For each scenario:
 - [ ] RSO / safety check passed.
 
 ## D. At the pad
-- [ ] Rocket on the rail, vertical and **still** (pad rest needs 2 s upright and motionless).
+- [ ] Rocket on the rail, vertical.
 - [ ] **Close SW401 (arm).** Listen:
   - [ ] **Rapid double chirp every second**: armed, e-match continuity OK. Go.
   - **Rapid triple chirp**: e-match OPEN. Open SW401, fix the connection, re-arm.
+  - **Three long tones, repeating**: the computer is NOT flyable. It has aborted (an IMU fault) or it believes it has already launched, so it won't arm and the chute won't fire. Open SW401 and power-cycle with SW401 open, then re-arm. If it comes back, no-go.
   - **Silent**: no pyro power. Check the battery and the switch.
 - [ ] Stand clear and keep the rocket still for ~3 s after arming. In that time:
   - the launch ground reference is captured;
-  - the flash log is pre-erased.
+  - the flash log starts recording (everything from here on is kept, even if launch is never detected).
+- [ ] **Launch detection arms 30 s after SW401 closes: one long (1.5 s) beep** (and a green LED flash). Wait for it before igniting. **No long beep within 40 s of closing SW401 is a no-go**: the computer isn't in the armed state. Open SW401, power-cycle with it open, and re-arm. If the motor lights early anyway, the 8 m climb backstop still catches the launch (about 1.5–2 s in). Opening SW401 disarms it, and re-closing restarts the 30 s.
 - [ ] Install the igniter last, per range procedure.
-- [ ] Avoid power-cycling the flight computer after arming. If it does reboot with SW401 closed, it re-arms itself about 0.1 s after boot: continuity check, fired flags cleared, new ground reference. Keep the rocket still for 3 s afterwards and listen for the double chirp.
+- [ ] Avoid power-cycling the flight computer after arming. If it does reboot with SW401 closed, it re-arms itself about 0.1 s after boot: continuity check, fired flags cleared, new ground reference. Keep the rocket still for 3 s afterwards, listen for the double chirp, and wait the 30 s again.
 - [ ] Clear the pad. Launch on the RSO's countdown.
 
 ## E. Recovery
 - [ ] **1 Hz continuous beep (locator)**: touchdown detected and the log written to SD. If it's still the armed double chirp, the computer hasn't called touchdown yet. That's fine: the flight is in flash.
 - [ ] **Open SW401 before handling the rocket.** Treat any unfired charge as live.
 - [ ] Power off. Flash keeps the flight even if it never reached the SD card.
+- [ ] Open SW401 promptly even if touchdown was never called. With a card in, that copies the flash log to the SD card: on the pad straight away, or after a launch once the rocket has been lying still for 1 s (and at least 30 s after liftoff). Expect a pause of a few seconds while it copies. Without a card, the log stays in flash and can't be overwritten.
 
 ## F. After the flight
 - [ ] Copy `FLIGHT_0NN.CSV` and `FLIGHT_0NN.LOG` off the SD card.
-  - If the CSV is missing, power the board with a card inserted: the flight is copied from flash at boot.
-  - Or send `U` over USB to dump it.
+  - Opening SW401 normally writes the CSV even if touchdown or launch was never detected. If it's still missing (no card, or the copy failed), power the board with a card inserted: the log in flash is copied to the next `FLIGHT_XXX.CSV` at boot. Look for `copying it to FLIGHT_XXX.CSV`.
+  - Or, with no card: `python tools/flash_dump.py --port COMx` (sends `U`) saves it to a CSV.
+  - Get the log off before the next flight. Arming never erases a log that isn't on a card yet; it appends to it. But the old log takes up room, and if the flash fills, the new flight stops recording to flash.
 - [ ] Plot it: `flight_plot('FLIGHT_0NN.CSV')` in MATLAB. Check that the summary's "PID rebuild vs logged output" line has no warning.
 - [ ] Note any `[FSM]`, `[PYRO]` or `[WARN]` lines from the `.LOG` file in your flight notes.
 
@@ -122,8 +130,9 @@ For each scenario:
 | Signal | Meaning |
 |---|---|
 | White LED blinking | Flight firmware running |
-| Green flash | Pad rest latched (ready for launch detection) |
+| Green flash + one long (1.5 s) beep | Launch detection armed (30 s after SW401 closed) |
 | Fast red blink at boot | IMU failed to start — no-go |
 | Rapid double chirp / 1 s | Armed, e-match continuity OK |
 | Rapid triple chirp / 1 s | Armed, e-match **OPEN** |
+| Three long tones, repeating | **Not flyable** (aborted, or a false liftoff). No-go |
 | 1 Hz continuous beep | Landed, log written |

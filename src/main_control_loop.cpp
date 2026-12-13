@@ -62,12 +62,44 @@ uint32_t last_loop_time = 0;
 // continuity-open buzzer feedback. See the arming-switch block in loop(),
 // and section 6 for the buzzer, which follows the ARM_SENSE level.
 //
-// These only track pad-rest edges for the accel bias calibration:
-// pad_still_prev — the pad-rest timer running (upright and still), which
-// opens a fresh calibration window; pad_rest_prev — the latch itself, which
-// locks the calibration in, at the same moment the old auto-arm step used to.
-static bool pad_still_prev = false;
-static bool pad_rest_prev  = false;
+// Edges of the arming settle window (ARM_SETTLE_MS), which is also the
+// accel bias calibration window: cal_window_prev — the window running,
+// opened fresh on each arming edge; launch_armed_prev — its successful end,
+// which locks the calibration in.
+static bool cal_window_prev   = false;
+static bool launch_armed_prev = false;
+
+// Long beep when the settle window ends (launch detection live). Covers
+// the BUZZ_LAUNCH_READY pattern (200 ms gap + 1.5 s tone) plus a short
+// silence before the armed chirps resume.
+#define BUZZ_LAUNCH_READY_MS 2000
+static uint32_t ready_beep_ms = 0;       // 0 = not playing
+
+#ifdef HOLD_DOWN_TEST
+// Hold-down (static fire) test on a pitch/yaw pivot stand. After the 30 s
+// arming settle, a HOLD_COUNTDOWN_MS countdown (1 Hz beeps, fast beeps for
+// the last HOLD_COUNTDOWN_FAST_MS), then the board fires the igniter on
+// PYRO2 and the flight controller steers for HOLD_BURN_WINDOW_MS. PYRO1
+// (the ejection charge) never fires in this build. Abort: send X, or open
+// SW401 before the countdown ends.
+#define HOLD_COUNTDOWN_MS       30000
+#define HOLD_COUNTDOWN_FAST_MS  5000
+#define HOLD_BURN_WINDOW_MS     6000    // F-15 burns ~3.5 s, plus igniter delay
+static uint32_t hold_countdown_ms = 0;   // countdown start (0 = not counting)
+static uint32_t hold_last_call_s  = 0;
+static bool     igniter_ok        = false;
+#endif
+
+// Opening SW401 copies the flash log to the SD card (logger_save_to_sd()).
+// On the pad that happens straight away. After a launch it waits until the
+// rocket is clearly down — at least SW401_SAVE_MIN_FLIGHT_MS after liftoff
+// and lying still for SW401_SAVE_STILL_MS (the landing detector's accel and
+// gyro bands) — so a switch knocked open in the air never stalls the loop.
+#define SW401_SAVE_MIN_FLIGHT_MS 30000
+#define SW401_SAVE_STILL_MS      1000
+static bool     sd_save_pad    = false;  // opened on the pad: copy this tick
+static uint32_t sd_still_ms    = 0;      // after a launch: still since (0 = not still)
+static bool     sd_flight_done = false;  // after a launch: already closed out
 
 // ARM_SENSE divider: 10K/4.7K, ratio 0.3197. The pyro pack voltage isn't
 // sensed directly on this board, but the ARM_SENSE pin gives it indirectly.
@@ -92,6 +124,11 @@ static bool     arm_now       = false;
 static bool     arm_prev      = false;
 static bool     seen_disarmed = false;   // latches once SW401 has read OFF since boot
 static bool     cont_open     = false;   // e-match read OPEN at the last arming edge — picks the buzzer pattern
+// SW401 closed while the FSM already thinks it's flying (a false liftoff on
+// the ground): the arming is ignored, so the fired flags aren't cleared and
+// launch detection is gone. Latched until reboot; the buzzer plays the
+// fault pattern instead of the armed chirps so the crew knows it's a no-go.
+static bool     arm_refused   = false;
 
 // White LED heartbeat — blinks for as long as the flight firmware is
 // running, so the build on the board is identifiable without a laptop.
@@ -279,7 +316,7 @@ void setup() {
         }
     }
 
-    // Green LED — bench aid, flashed by flight_sm.cpp on pad-rest latch.
+    // Green LED — bench aid, flashed by flight_sm.cpp when launch detection arms.
     // White LED — flight-firmware heartbeat, see heartbeat_update().
     // Red LED — fast blink on a sensor-init fault.
     pinMode(PIN_LED_GREEN, OUTPUT);
@@ -461,6 +498,17 @@ void loop() {
             bool  cont_ok = pyro_check_continuity(PIN_PYRO1_SENSE, pack_v);
             fsm_set_armed(&fsm, true);
             cont_open = !cont_ok;
+#ifdef HOLD_DOWN_TEST
+            // PYRO2 carries the motor igniter; PYRO1 should be empty.
+            igniter_ok = pyro_check_continuity(PIN_PYRO2_SENSE, pack_v);
+            cont_open  = !igniter_ok;   // triple chirp = igniter OPEN
+            Serial.print("[HOLD] Igniter (PYRO2) continuity: ");
+            Serial.println(igniter_ok ? "OK" : "OPEN — the test won't fire");
+            if (cont_ok)
+                Serial.println("[HOLD] PYRO1 shows continuity — this build never fires it, "
+                               "but take the ejection charge out for a static fire.");
+            hold_countdown_ms = 0;
+#endif
             Serial.print("[ARM] SW401 CLOSED — new flight armed. Continuity: ");
             Serial.print(cont_ok ? "OK" : "OPEN");
             Serial.print("  pack=");
@@ -476,6 +524,20 @@ void loop() {
             fsm_set_armed(&fsm, false);
             alt_ground_capture_cancel(&alt_est);
             Serial.println("[ARM] SW401 OPEN — disarmed.");
+            sd_save_pad = true;
+        } else if (!arm_now && arm_prev && fsm.state == STATE_ABORT) {
+            sd_save_pad = true;
+        } else if (!arm_now && arm_prev && fsm.state >= STATE_POWERED && fsm.state <= STATE_MAIN) {
+            Serial.println("[ARM] SW401 OPEN after launch — the log goes to the SD card once the rocket is down and still.");
+        } else if (arm_now && !arm_prev && fsm.state >= STATE_POWERED && fsm.state <= STATE_MAIN &&
+                   !fsm.resumed) {
+            // The switch can't be closed in flight, so this is a false
+            // liftoff on the ground. (A watchdog resume boots with it
+            // already closed — that's the !fsm.resumed.)
+            arm_refused = true;
+            Serial.print("[ARM] SW401 CLOSED but the FSM is in ");
+            Serial.print(STATE_NAMES[fsm.state]);
+            Serial.println(" — NOT armed. No-go: open SW401 and power-cycle.");
         }
         arm_prev = arm_now;
     }
@@ -517,6 +579,8 @@ void loop() {
             // re-streams the RAM buffer on demand after recovery, any
             // number of times, as long as power hasn't been lost.
             logger_usb_dump();
+        } else if (c == 'C') {
+            logger_clock_command();   // C<unix time>: sets the clock that dates the SD files
         }
 #ifdef SIM_MODE
         else {
@@ -573,16 +637,15 @@ void loop() {
     // for ~10 s), and it takes only the vertical share of thrust in a tilt.
     float accel_vert_g = mahrs_vertical_accel_g(&imu_data);
 
-    // T8: accel calibration samples — only while the pad-rest timer is
-    // running (upright and still, armed or not). Each new still window
-    // starts from scratch, so time spent being carried or lying flat never
-    // reaches the average. Locked in at the latch, after fsm_update().
+    // T8: accel calibration samples — over the whole arming settle window
+    // (see ARM_SETTLE_MS for why handling partway through doesn't spoil
+    // it). Each arming edge starts from scratch; locked in when launch
+    // detection arms, after fsm_update().
     {
-        bool pad_still = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
-                         fsm.pad_rest_start_ms != 0;
-        if (pad_still && !pad_still_prev) alt_calibrate_reset(&alt_est);
-        if (pad_still) alt_calibrate_sample(&alt_est, accel_vert_g);   // same signal alt_update() integrates
-        pad_still_prev = pad_still;
+        bool cal_window = fsm.state == STATE_ARMED && !fsm.launch_armed;
+        if (cal_window && !cal_window_prev) alt_calibrate_reset(&alt_est);
+        if (cal_window) alt_calibrate_sample(&alt_est, accel_vert_g);   // same signal alt_update() integrates
+        cal_window_prev = cal_window;
     }
 
     float pressure_for_est = baro_data.valid ? (baro_data.pressure_pa / 100.0f) : NAN;
@@ -600,7 +663,6 @@ void loop() {
         } else {
             switch (alt_ground_capture_sample(&alt_est, pressure_for_est)) {
                 case ALT_CAPTURE_DONE:
-                    fsm_set_launch_baseline(&fsm, alt_est.altitude_m);
                     Serial.print("[ALT] Launch ground reference set: ");
                     Serial.print(alt_est.ground_pressure, 3);
                     Serial.print(" hPa (");
@@ -608,6 +670,7 @@ void loop() {
                     Serial.print(" of ");
                     Serial.print(ALT_GROUND_SAMPLES);
                     Serial.println(" samples, outliers dropped). Altitude zeroed.");
+                    fsm_reset_climb_ref(&fsm);   // the re-zero steps the baro altitude
                     break;
                 case ALT_CAPTURE_RESTARTED:
                     Serial.print("[ALT] Ground reference rejected — only ");
@@ -633,28 +696,59 @@ void loop() {
 
     // ── 4. FLIGHT STATE MACHINE ───────────────────────────────
     fsm_update(&fsm, accel_up_g, alt_est.velocity_ms,
-               accel_mag_g, gyro_rate_dps, alt_est.altitude_m, imu_data.valid);
+               accel_mag_g, gyro_rate_dps, alt_est.altitude_m,
+               alt_est.baro_altitude_m, imu_data.valid);
 
-    // Accel bias lock, on the pad-rest latch — independent of the arming
-    // switch; the vehicle just has to have sat still long enough. Runs
-    // right after fsm_update() so the FSM's baseline snapshot from this
-    // same tick can be moved onto the re-synced altitude.
-    {
-        bool pad_rest_now = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
-                             fsm.pad_rest_satisfied;
-        if (pad_rest_now && !pad_rest_prev) {
-            if (alt_calibrate_finish(&alt_est)) {   // T8: lock in accel bias before flight
-                fsm_set_pad_rest_baseline(&fsm, alt_est.altitude_m);
-                Serial.print("[INIT] Pad-rest latched — accel bias locked in: ");
-                Serial.print(alt_est.accel_bias_ms2, 3);
-                Serial.println(" m/s^2. Velocity zeroed, altitude re-synced to baro.");
-            } else {
-                Serial.println("[INIT] Pad-rest latched — accel calibration rejected "
-                               "(not upright/still); bias will be learned from the baro.");
+    // Accel bias lock, at the end of the arming settle window.
+    if (fsm.launch_armed && !launch_armed_prev) {
+        ready_beep_ms = now_ms ? now_ms : 1;   // long beep: launch detection live
+#ifdef HOLD_DOWN_TEST
+        hold_countdown_ms = now_ms ? now_ms : 1;
+        hold_last_call_s  = 0;
+        Serial.print("[HOLD] COUNTDOWN — igniter fires in ");
+        Serial.print(HOLD_COUNTDOWN_MS / 1000);
+        Serial.println(" s. Send X or open SW401 to abort.");
+#endif
+        if (alt_calibrate_finish(&alt_est)) {   // T8: lock in accel bias before flight
+            Serial.print("[INIT] Accel bias locked in: ");
+            Serial.print(alt_est.accel_bias_ms2, 3);
+            Serial.println(" m/s^2. Velocity zeroed, altitude re-synced to baro.");
+        } else {
+            Serial.println("[INIT] Accel calibration rejected; bias will be learned from the baro.");
+        }
+    }
+    launch_armed_prev = fsm.launch_armed;
+
+#ifdef HOLD_DOWN_TEST
+    // Hold-down countdown → ignition → burn window.
+    if (hold_countdown_ms != 0) {
+        if (fsm.state != STATE_ARMED || !arm_now) {
+            hold_countdown_ms = 0;
+            Serial.println("[HOLD] Countdown aborted.");
+        } else {
+            uint32_t left_ms = HOLD_COUNTDOWN_MS - min(now_ms - hold_countdown_ms, (uint32_t)HOLD_COUNTDOWN_MS);
+            uint32_t left_s  = (left_ms + 999) / 1000;
+            if (left_s != hold_last_call_s && (left_s <= 10 || left_s % 5 == 0) && left_s > 0) {
+                hold_last_call_s = left_s;
+                Serial.print("[HOLD] T-");
+                Serial.println(left_s);
+            }
+            if (left_ms == 0) {
+                hold_countdown_ms = 0;
+                if (!igniter_ok) {
+                    Serial.println("[HOLD] Igniter continuity was OPEN — NOT firing. Open SW401 and check it.");
+                    fsm_abort(&fsm);
+                } else {
+                    Serial.println("[HOLD] IGNITION — firing PYRO2.");
+                    pyro_fire_drogue(&pyros);   // PYRO2 = igniter in this build
+                    fsm_hold_down_ignite(&fsm);
+                }
             }
         }
-        pad_rest_prev = pad_rest_now;
     }
+    if (fsm.state == STATE_POWERED && now_ms - fsm.powered_entry_ms >= HOLD_BURN_WINDOW_MS)
+        fsm_hold_down_end(&fsm);
+#endif
 
     bool state_changed = fsm_state_changed(&fsm);
 
@@ -683,7 +777,9 @@ void loop() {
                 // First attempt on entry; section 6 retries every loop
                 // until it actually fires (pyro_fire_main() can decline —
                 // e.g. not armed — and this is a one-shot switch block).
+#ifndef HOLD_DOWN_TEST
                 pyro_fire_main(&pyros, alt_est.altitude_m);
+#endif
                 break;
             case STATE_LANDED:
                 servo_disable();
@@ -697,6 +793,30 @@ void loop() {
             default:
                 break;
         }
+    }
+
+    // SW401 opened: copy the flash log to the SD card. On the pad (or
+    // aborted) right away; after a launch only once the rocket is down —
+    // then it closes the flight out like a detected landing would.
+    if (sd_save_pad) {
+        sd_save_pad = false;
+        logger_save_to_sd();
+    }
+    if (!arm_now && !sd_flight_done && fsm.state >= STATE_POWERED && fsm.state <= STATE_MAIN &&
+        now_ms - fsm.powered_entry_ms >= SW401_SAVE_MIN_FLIGHT_MS) {
+        bool still = imu_data.valid &&
+                     accel_mag_g > LANDED_ACCEL_LOW_G && accel_mag_g < LANDED_ACCEL_HIGH_G &&
+                     gyro_rate_dps < LANDED_GYRO_THRESHOLD_DPS;
+        if (!still)                sd_still_ms = 0;
+        else if (sd_still_ms == 0) sd_still_ms = now_ms ? now_ms : 1;
+        else if (now_ms - sd_still_ms >= SW401_SAVE_STILL_MS) {
+            sd_still_ms    = 0;
+            sd_flight_done = true;
+            Serial.println("[LOGGER] SW401 open and the rocket is down — closing out the flight log.");
+            logger_finalize();   // once only; the landing detector's later call is a no-op
+        }
+    } else {
+        sd_still_ms = 0;
     }
 
     // ── 5. CONTROL & ACTUATION ────────────────────────────────
@@ -730,9 +850,11 @@ void loop() {
     // only called once on state entry above, and pyro_fire_main() can
     // legitimately decline once (e.g. transient not-armed) with nothing
     // else that would ever ask again.
+#ifndef HOLD_DOWN_TEST   // the hold-down build never fires the ejection charge
     if (fsm.state == STATE_MAIN && !pyros.main_fired) {
         pyro_fire_main(&pyros, alt_est.altitude_m);
     }
+#endif
     pyro_update(&pyros);
     indicator_update(&indicator, fsm.state);
 
@@ -740,11 +862,25 @@ void loop() {
     // battery connected) → armed pattern, in every state, including a
     // switch already closed at boot; low → silent. After landing the armed
     // pattern becomes the locator. buzzer_set() is idempotent, so calling
-    // it every tick doesn't restart the pattern.
+    // it every tick doesn't restart the pattern. The exceptions: the long
+    // beep that marks the end of the 30 s arming settle, cut short if the
+    // switch opens or the state leaves ARMED; and the fault pattern when
+    // the board can't fly — ABORT, or an arming it refused (arm_refused).
     {
+        if (ready_beep_ms != 0 &&
+            (!arm_now || fsm.state != STATE_ARMED || now_ms - ready_beep_ms >= BUZZ_LAUNCH_READY_MS))
+            ready_beep_ms = 0;
+
         buzzer_pattern_t want = BUZZ_SILENT;
         if (arm_now) {
             if (fsm.state == STATE_LANDED) want = BUZZ_LOCATOR;
+            else if (fsm.state == STATE_ABORT || arm_refused) want = BUZZ_FAULT;
+            else if (ready_beep_ms != 0)   want = BUZZ_LAUNCH_READY;
+#ifdef HOLD_DOWN_TEST
+            else if (hold_countdown_ms != 0)
+                want = (now_ms - hold_countdown_ms >= HOLD_COUNTDOWN_MS - HOLD_COUNTDOWN_FAST_MS)
+                       ? BUZZ_COUNTDOWN : BUZZ_LOCATOR;
+#endif
             else                           want = cont_open ? BUZZ_CONT_OPEN : BUZZ_ARMED;
         }
         buzzer_set(&buzz, want);
@@ -780,7 +916,7 @@ void loop() {
                 now_ms - baro_last_ms < TLM_BARO_STALE_MS) flags |= TLM_F_BARO_OK;
             if (fsm.tvc_enabled)                    flags |= TLM_F_TVC_LIVE;
             if (arm_now)                            flags |= TLM_F_ARM_SWITCH;
-            if (fsm.pad_rest_satisfied)             flags |= TLM_F_PAD_REST;
+            if (fsm.launch_armed)                   flags |= TLM_F_LAUNCH_ARMED;
             if (fsm.launch_detect_ms != 0)          flags |= TLM_F_LAUNCH_DET;
             if (alt_est.ground_capturing)           flags |= TLM_F_GROUND_CAP;
             if (pyros.main_fired)                   flags |= TLM_F_MAIN_FIRED;
@@ -855,5 +991,8 @@ void loop() {
     rec.baro_valid   = baro_data.valid;   // T9: set correctly now that T7 is landed
     rec.mag_valid    = mag_fresh;
 
+    // The flash log may only start over when full if this is a quiet pad
+    // wait — once any launch trigger has been seen, everything is kept.
+    logger_allow_wrap(fsm.state == STATE_ARMED && !fsm.launch_seen);
     logger_write(&rec);
 }

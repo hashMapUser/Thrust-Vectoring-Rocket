@@ -14,6 +14,8 @@ typedef enum {
     BUZZ_CONT_OPEN,      /* rapid triple chirp every 1 s — armed, e-match OPEN */
     BUZZ_LOCATOR,        /* 1 Hz continuous — post-landing recovery      */
     BUZZ_LAUNCH_READY,   /* one 1.5 s tone — arming settle over, launch detection live */
+    BUZZ_COUNTDOWN,      /* fast chirps, 5 per second — hold-down test: ignition imminent */
+    BUZZ_FAULT,          /* three long tones, repeating — not flyable: aborted, or SW401 closed after a false liftoff */
     BUZZ_PATTERN_COUNT
 } buzzer_pattern_t;
 

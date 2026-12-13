@@ -12,7 +12,10 @@
 
 // Fire pulse duration [ms].
 // 150 ms is ample for ignition; shorter pulse limits contact energy if match fails open.
+// The hold-down build sets it longer for a motor igniter (platformio.ini).
+#ifndef PYRO_FIRE_DURATION_MS
 #define PYRO_FIRE_DURATION_MS 150
+#endif
 
 // Minimum altitude to allow main deploy [m AGL].
 // This flight is single-deploy at apogee: ground protection against an
@@ -118,7 +121,8 @@ bool pyro_check_continuity(uint8_t sense_pin, float pack_v);
 void pyro_fire_drogue(PyroState *pyro);
 
 /**
- * Fire the main charge if altitude_m > PYRO_MAIN_MIN_ALT_M.
+ * Fire the main charge if altitude_m >= PYRO_MAIN_MIN_ALT_M (no check
+ * when that floor is 0).
  * Non-blocking. Call pyro_update() every loop.
  */
 void pyro_fire_main(PyroState *pyro, float altitude_m);

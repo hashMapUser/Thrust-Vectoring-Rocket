@@ -50,7 +50,7 @@ static bool     g_launch_set   = false;   // L accepted; g_ign_us is ignition
 static uint64_t g_ign_us       = 0;
 static bool     g_continued    = false;   // this boot carries on after the simulated hang
 static double   g_cont_off_s   = 0.0;
-static bool     g_pad_rest     = false;
+static bool     g_detect_live  = false;   // launch detection running: armed and settled, or switch open (failsafe)
 static int      g_countdown    = -1;
 static bool     g_ignited_msg  = false;
 static bool     g_was_armed    = false;
@@ -149,8 +149,9 @@ static void print_menu() {
     for (int i = 0; i < SIM_SCENARIO_COUNT; i++)
         Serial.printf("  %d  %-15s %s\n", i + 1, SIM_SCENARIOS[i].name, SIM_SCENARIOS[i].about);
     Serial.printf(" Selected: %d (%s)\n", g_sc + 1, SIM_SCENARIOS[g_sc].name);
-    Serial.println(" Wait for \"[FSM] PAD REST SATISFIED\", then send L to launch (5 s countdown).");
-    Serial.println(" Close SW401 first to fly it armed. T = telemetry for tools/flight_live.py,");
+    Serial.println(" Close SW401 and wait for \"[FSM] LAUNCH DETECTION ARMED\" (30 s) — or leave it");
+    Serial.println(" open to test the unarmed failsafe — then send L to launch (5 s countdown).");
+    Serial.println(" T = telemetry for tools/flight_live.py,");
     Serial.println(" ? = this menu, Z = reboot for the next run.");
     Serial.println("====================================================================");
 }
@@ -187,8 +188,9 @@ void sim_command(char c) {
         case 'L': case 'l':
             if (g_launch_set) {
                 Serial.println("[SIM] Already launched — send Z to reboot for another run.");
-            } else if (!g_pad_rest) {
-                Serial.println("[SIM] Not yet: wait for \"[FSM] PAD REST SATISFIED\" (2 s still after boot), then send L.");
+            } else if (!g_detect_live) {
+                Serial.println("[SIM] Not yet: wait for \"[FSM] LAUNCH DETECTION ARMED\" (30 s after closing SW401), "
+                               "or open SW401 to fly unarmed, then send L.");
             } else {
                 g_ign_us     = micros64() + (uint64_t)COUNTDOWN_S * 1000000ULL;
                 g_launch_set = true;
@@ -252,7 +254,7 @@ static void report() {
         check_true("Launch trigger seen, then rejected", g_ev.triggers > 0 && g_ev.false_triggers > 0);
         check_true("No liftoff (never POWERED)", isnan(e[STATE_POWERED]));
         check_true("Main not fired", isnan(g_ev.t_main));
-        check_true("Pad rest latched again after the bump", g_pad_rest);
+        check_true("Launch detection still live after the bump", g_detect_live);
     } else {
         Serial.print(" Simulated rocket: liftoff ");
         if (m.t_liftoff >= 0) Serial.printf("T+%.2f", m.t_liftoff);
@@ -307,7 +309,7 @@ static void report() {
 // ------------------------------------------------------------
 void sim_observe(const FlightSM *fsm, bool main_fired, float altitude_m) {
     sim_begin();
-    g_pad_rest = fsm->pad_rest_satisfied;
+    g_detect_live = fsm->launch_armed || fsm->state == STATE_IDLE;
     if (!g_launch_set) return;
 
     double t = sim_t();

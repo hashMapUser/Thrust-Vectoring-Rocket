@@ -129,9 +129,12 @@ void logger_write(const LogRecord *rec);
 void logger_allow_wrap(bool allowed);
 
 /**
- * Append a state-transition checkpoint line directly to the SD .LOG file.
- * Call on every FSM state change. State changes are infrequent, so the
- * SD write here is fine, and it survives a power loss before finalize().
+ * Append a state-transition checkpoint line to the SD .LOG file.
+ * Call on every FSM state change. On the ground the line goes to the card
+ * at once; from POWERED to MAIN it is held in RAM and written with the
+ * next ground-state checkpoint or at logger_finalize(), since an SD write
+ * can stall the control loop for hundreds of ms. (The flash log records
+ * the state in every row, so a power loss in flight loses nothing.)
  * Also drives the flash log: ARMED starts recording, IDLE (disarmed)
  * pauses it, POWERED starts it if it isn't running (flew unarmed). A
  * flash log not yet on the SD card is appended to, never erased.

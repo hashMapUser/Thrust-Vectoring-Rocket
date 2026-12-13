@@ -28,8 +28,10 @@
 //
 //  SD card          : Written at three points —
 //                       1. A checkpoint text line on every FSM state
-//                          change, appended immediately to FLIGHT_XXX.LOG
-//                          so it survives a power loss before finalize().
+//                          change, appended to FLIGHT_XXX.LOG — at once on
+//                          the ground; lines from liftoff to landing are
+//                          held in RAM and written at landing, so the card
+//                          is never touched in flight.
 //                       2. The flight copied to FLIGHT_XXX.CSV once, on
 //                          logger_finalize() (landing) — from flash when it
 //                          holds the flight, otherwise from the RAM buffer.
@@ -173,7 +175,7 @@ static CivilTime civil_time(uint32_t t) {
 
 static void print_time(Print &out, uint32_t t) {
     CivilTime c = civil_time(t);
-    char s[24];
+    char s[40];
     snprintf(s, sizeof(s), "%04u-%02u-%02u %02u:%02u:%02u",
              c.year, c.month, c.day, c.hour, c.minute, c.second);
     out.print(s);
@@ -653,6 +655,45 @@ void logger_write(const LogRecord *rec) {
     flog_service(false);
 }
 
+// Checkpoint lines from liftoff to landing wait here: an SD write can
+// stall for hundreds of ms, and in flight that would hold up the control
+// loop (and past 500 ms trip the watchdog). They go to the card with the
+// next checkpoint outside flight, or at logger_finalize(). A flight passes
+// through four in-flight states (POWERED, COAST, APOGEE, MAIN), so this
+// never fills.
+typedef struct {
+    uint32_t    t_ms;
+    uint32_t    rtc;
+    FlightState state;
+    float       altitude_m;
+} Checkpoint;
+
+#define CHECKPOINT_QUEUE 8
+static Checkpoint _cp_queue[CHECKPOINT_QUEUE];
+static uint8_t    _cp_count = 0;
+
+static void checkpoint_print(Print &out, const Checkpoint &c) {
+    out.print("T=");     out.print(c.t_ms);
+    if (clock_valid(c.rtc)) { out.print("  "); print_time(out, c.rtc); }
+    out.print("  ");     out.print(STATE_NAMES[(int)c.state]);
+    out.print("  ALT="); out.print(c.altitude_m, 1);
+    out.println(" m");
+}
+
+// Append the queued lines (and `now`, if given) to the .LOG file.
+static void checkpoint_write_sd(const Checkpoint *now) {
+    if (!_sd_ready || (_cp_count == 0 && !now)) return;
+    FsFile f = _sd.open(_log_name, O_WRONLY | O_CREAT | O_APPEND);
+    if (!f) {
+        Serial.println("[LOGGER] Checkpoint write failed — could not open log file");
+        return;
+    }
+    for (uint8_t i = 0; i < _cp_count; i++) checkpoint_print(f, _cp_queue[i]);
+    _cp_count = 0;
+    if (now) checkpoint_print(f, *now);
+    f.close();
+}
+
 void logger_checkpoint(FlightState state, float altitude_m) {
     Serial.print("[LOGGER] Checkpoint: ");
     Serial.print(STATE_NAMES[(int)state]);
@@ -667,22 +708,19 @@ void logger_checkpoint(FlightState state, float altitude_m) {
 
     if (!_sd_ready) return;
 
-    FsFile f = _sd.open(_log_name, O_WRONLY | O_CREAT | O_APPEND);
-    if (!f) {
-        Serial.println("[LOGGER] Checkpoint write failed — could not open log file");
+    Checkpoint c = { millis(), rtc_get(), state, altitude_m };
+    if (state >= STATE_POWERED && state <= STATE_MAIN) {   // in flight: no SD access
+        if (_cp_count < CHECKPOINT_QUEUE) _cp_queue[_cp_count++] = c;
         return;
     }
-    f.print("T=");     f.print(millis());
-    if (clock_valid(rtc_get())) { f.print("  "); print_time(f, rtc_get()); }
-    f.print("  ");      f.print(STATE_NAMES[(int)state]);
-    f.print("  ALT=");  f.print(altitude_m, 1);
-    f.println(" m");
-    f.close();
+    checkpoint_write_sd(&c);
 }
 
 void logger_finalize() {
     if (_finalized) return;
     _finalized = true;
+
+    checkpoint_write_sd(nullptr);   // in-flight lines, if landing wasn't the trigger
 
     bool from_flash = flog_close();
 

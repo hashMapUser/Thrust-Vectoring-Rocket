@@ -78,7 +78,8 @@ void fsm_init(FlightSM *fsm) {
     fsm->tvc_enabled             = false;
     fsm->launch_armed            = false;
     fsm->launch_seen             = false;
-    fsm->launch_accel_g          = 1.0f;   // at rest on the rail
+    fsm->axial_accel_g           = 1.0f;   // at rest on the rail
+    fsm->burnout_since_ms        = 0;
     fsm->last_update_ms          = millis();
     fsm->climb_ref_m             = NAN;
     fsm->climb_since_ms          = 0;
@@ -126,6 +127,20 @@ void fsm_resume(FlightSM *fsm, FlightState saved, uint32_t ms_since_launch,
     fsm->prev_state = STATE_IDLE;   // let fsm_state_changed() report the entry
 }
 
+#ifdef HOLD_DOWN_TEST
+void fsm_hold_down_ignite(FlightSM *fsm) {
+    if (fsm->state != STATE_ARMED) return;
+    liftoff(fsm, millis(), "hold-down test, igniter fired.");
+}
+
+void fsm_hold_down_end(FlightSM *fsm) {
+    if (fsm->state != STATE_POWERED) return;
+    Serial.println("[FSM] Hold-down test: burn window over — TVC off.");
+    fsm->tvc_enabled = false;
+    enter_state(fsm, STATE_LANDED);
+}
+#endif
+
 void fsm_abort(FlightSM *fsm) {
     fsm->tvc_enabled = false;
     enter_state(fsm, STATE_ABORT);
@@ -168,8 +183,8 @@ void fsm_update(FlightSM *fsm,
 
     update_led(now);
 
-    // G2 — low-pass the launch accel (LAUNCH_ACCEL_TAU_MS).
-    fsm->launch_accel_g += dt_ms / (LAUNCH_ACCEL_TAU_MS + dt_ms) * (accel_up_g - fsm->launch_accel_g);
+    // G2 — low-pass the axial accel (LAUNCH_ACCEL_TAU_MS), for launch and burnout.
+    fsm->axial_accel_g += dt_ms / (LAUNCH_ACCEL_TAU_MS + dt_ms) * (accel_up_g - fsm->axial_accel_g);
 
     // ── FAULT DETECTION ──────────────────────────────────────────
     // lsm6dsox_read() only reports invalid after several consecutive bad
@@ -214,6 +229,12 @@ void fsm_update(FlightSM *fsm,
                 led_off_ms = now + LAUNCH_ARMED_LED_FLASH_MS;
             }
 
+#ifdef HOLD_DOWN_TEST
+            // No launch detection on a stand — the main loop's countdown
+            // fires the igniter and calls fsm_hold_down_ignite().
+            break;
+#endif
+
             if (climb_detected(fsm, baro_alt_m, dt_ms, now)) {
                 liftoff(fsm, now, "climb backstop (baro rose 8 m).");
                 break;
@@ -223,7 +244,7 @@ void fsm_update(FlightSM *fsm,
             if (!accel_live) break;
 
             if (fsm->launch_detect_ms == 0) {
-                if (fsm->launch_accel_g > LAUNCH_ACCEL_THRESHOLD_G) {
+                if (fsm->axial_accel_g > LAUNCH_ACCEL_THRESHOLD_G) {
                     fsm->launch_detect_ms = now;
                     fsm->launch_seen      = true;
                     fsm->tvc_enabled      = true;   // steer from first motion, not just after confirmation
@@ -231,7 +252,7 @@ void fsm_update(FlightSM *fsm,
                         ? "[FSM] >> LAUNCH ACCEL DETECTED WITH SW401 OPEN! TVC live. Waiting for it to hold..."
                         : "[FSM] >> LAUNCH ACCEL DETECTED! TVC live. Waiting for it to hold...");
                 }
-            } else if (fsm->launch_accel_g < LAUNCH_RELEASE_G) {
+            } else if (fsm->axial_accel_g < LAUNCH_RELEASE_G) {
                 // Not sustained — a knock, not a motor. Detection stays
                 // armed, so a real launch right after can still trigger.
                 Serial.println("[FSM] >> Accel dropped before the hold time — treating as a bump.");
@@ -249,10 +270,24 @@ void fsm_update(FlightSM *fsm,
             if (altitude_m > fsm->peak_altitude_m)
                 fsm->peak_altitude_m = altitude_m;
 
-            if (accel_up_g < BURNOUT_ACCEL_THRESHOLD_G) {
-                Serial.println("[FSM] >> MOTOR BURNOUT DETECTED. Coasting...");
-                fsm->tvc_enabled = false;
+#ifdef HOLD_DOWN_TEST
+            break;   // the stand holds it at 1 g — the main loop ends the burn window
+#endif
+            if (fsm->imu_fault) {
+                // Burnout is read off the IMU — with it gone, coast now so
+                // the apogee backstops (baro drop, launch timeout) can run.
+                Serial.println("[FSM] >> IMU FAULT IN POWERED — burnout can't be seen. Coasting...");
                 enter_state(fsm, STATE_COAST);
+            } else if (fsm->axial_accel_g < BURNOUT_ACCEL_THRESHOLD_G) {
+                if (fsm->burnout_since_ms == 0) {
+                    fsm->burnout_since_ms = now;
+                } else if (now - fsm->burnout_since_ms >= BURNOUT_CONFIRM_MS) {
+                    Serial.println("[FSM] >> MOTOR BURNOUT DETECTED. Coasting...");
+                    fsm->tvc_enabled = false;
+                    enter_state(fsm, STATE_COAST);
+                }
+            } else {
+                fsm->burnout_since_ms = 0;
             }
             break;
 

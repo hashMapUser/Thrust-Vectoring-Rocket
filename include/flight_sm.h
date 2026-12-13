@@ -77,8 +77,15 @@
 // burnout (BURNOUT_ACCEL_THRESHOLD_G), so a false trigger on the ground
 // sits in POWERED with nothing fired — reboot to clear it.
 
-// POWERED → COAST: motor burnout
+// POWERED → COAST: motor burnout. Judged on the same low-passed axial
+// accel as launch (LAUNCH_ACCEL_TAU_MS), and it must stay below the
+// threshold for BURNOUT_CONFIRM_MS: late in the F-15 burn the thrust only
+// holds ~1.5 g, and motor vibration riding on that would otherwise dip
+// single samples under 0.5 g and turn TVC off mid-burn (in simulation,
+// from 0.5 g rms of added vibration). Real burnout drops the reading
+// to about -0.1 g (drag), so this only delays COAST by ~0.15 s.
 #define BURNOUT_ACCEL_THRESHOLD_G  0.5f
+#define BURNOUT_CONFIRM_MS         100
 
 // G3 — Flight-proof velocity latch. All simulated cases (weak motor to
 // heavy) peak between 16 and 24 m/s, so 25 was unreachable — set below
@@ -170,8 +177,10 @@ typedef struct {
     // edge — tells the logger the flash log must not be recycled.
     bool     launch_seen;
 
-    // G2 — low-pass filtered accel_up_g, the signal launch detection uses.
-    float    launch_accel_g;
+    // G2 — low-pass filtered accel_up_g, the signal launch and burnout
+    // detection use.
+    float    axial_accel_g;
+    uint32_t burnout_since_ms;  // 0 = not below BURNOUT_ACCEL_THRESHOLD_G
     uint32_t last_update_ms;    // previous fsm_update() call, for the filters' dt
 
     // G2b — slowly tracking pad altitude (raw baro) and the climb timer.
@@ -180,7 +189,9 @@ typedef struct {
 
     // Fault flags. imu_fault latches on an invalid IMU reading: TVC goes
     // off, and so does velocity-based apogee (the velocity is integrated
-    // accel) — the baro-drop and launch-timeout backstops still run.
+    // accel) — the baro-drop and launch-timeout backstops still run. In
+    // POWERED it also moves straight to COAST, since burnout can no longer
+    // be seen (a frozen chip can hold a thrust reading forever).
     bool     imu_fault;
 
     // Set by fsm_resume() after a mid-flight watchdog reset. The velocity
@@ -242,6 +253,19 @@ void fsm_set_armed(FlightSM *fsm, bool armed);
  */
 void fsm_resume(FlightSM *fsm, FlightState saved, uint32_t ms_since_launch,
                 float peak_altitude_m, bool flight_proven);
+
+#ifdef HOLD_DOWN_TEST
+/**
+ * Hold-down test build only (pio run -e hold_down): the board has just
+ * fired the motor igniter — go to POWERED with TVC live, exactly as a
+ * detected liftoff would. Launch detection is off in this build (a rocket
+ * on a stand never accelerates), and so is burnout detection.
+ */
+void fsm_hold_down_ignite(FlightSM *fsm);
+
+/** Hold-down test: the burn window is over — TVC off, go to LANDED (which closes out the log). */
+void fsm_hold_down_end(FlightSM *fsm);
+#endif
 
 /** Emergency abort — safes all outputs, sets STATE_ABORT. Pad-side faults only. */
 void fsm_abort(FlightSM *fsm);

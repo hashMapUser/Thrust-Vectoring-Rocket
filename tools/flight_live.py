@@ -282,6 +282,10 @@ class SerialSource(Source):
     def _read(self, ser):
         buf = b""
         last_frame = last_start = 0.0
+        if self.start_cmd:
+            # Set the flight computer's clock (dates its SD files) - C<local Unix seconds>.
+            local_now = int(time.time()) + int(datetime.datetime.now().astimezone().utcoffset().total_seconds())
+            ser.write(f"C{local_now}\n".encode("ascii"))
         while not self.stopping.is_set():
             now = time.monotonic()
             # The firmware's stream is off until it gets a 'T', and goes off

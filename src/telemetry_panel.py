@@ -65,7 +65,7 @@ F_IMU_VALID  = 0x01
 F_BARO_OK    = 0x02
 F_TVC_LIVE   = 0x04
 F_ARM_SWITCH = 0x08
-F_PAD_REST   = 0x10
+F_LAUNCH_ARMED = 0x10
 F_LAUNCH_DET = 0x20
 F_GROUND_CAP = 0x40
 F_MAIN_FIRED = 0x80
@@ -682,7 +682,7 @@ STATE_LAMP_KEY = {
 FLAG_LAMPS = [
     ("IMU", F_IMU_VALID, "LAMP_GREEN"), ("BARO", F_BARO_OK, "LAMP_GREEN"),
     ("TVC", F_TVC_LIVE, "LAMP_WHITE"), ("ARM", F_ARM_SWITCH, "LAMP_AMBER"),
-    ("PAD", F_PAD_REST, "LAMP_GREEN"), ("LNCH", F_LAUNCH_DET, "LAMP_WHITE"),
+    ("RDY", F_LAUNCH_ARMED, "LAMP_GREEN"), ("LNCH", F_LAUNCH_DET, "LAMP_WHITE"),
     ("GND", F_GROUND_CAP, "LAMP_WHITE"), ("MAIN", F_MAIN_FIRED, "LAMP_AMBER"),
 ]
 # A dark IMU or BARO lamp is a fault, not just "off".
@@ -1156,7 +1156,7 @@ class DemoFlight:
         if tc >= 5.0:
             flags |= F_ARM_SWITCH
         if 7.0 <= tc < 10.5:
-            flags |= F_PAD_REST
+            flags |= F_LAUNCH_ARMED
         if 10.0 <= tc < 10.5:
             flags |= F_LAUNCH_DET
         if 5.0 <= tc < 6.4:
