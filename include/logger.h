@@ -87,9 +87,29 @@ typedef struct __attribute__((packed)) {
  * FLIGHT_XXX.CSV / FLIGHT_XXX.LOG filename pair.
  * @return true if the SD card is ready; false if SD.begin() failed
  *         (logging still works — to flash when it's up — but nothing
- *         reaches the card this session).
+ *         reaches the card until one mounts — see logger_card_poll()).
  */
 bool logger_init();
+
+/**
+ * Watch the card-detect switch. Call every loop tick; cheap, never blocks.
+ * A removal unmounts the card at once (the flight then stays in flash /
+ * goes over USB). An insertion only marks a mount as due — mounting
+ * blocks, so the caller decides when with logger_card_mount().
+ * Debounced SD_CD_DEBOUNCE_MS; acts on edges only.
+ * @return true while an inserted card is waiting to be mounted.
+ */
+bool logger_card_poll();
+
+/**
+ * Mount a card logger_card_poll() reported, pick new file names, and copy
+ * over a flight waiting in flash. BLOCKS — up to ~2 s for SdFat's init on
+ * a bad card, longer for a flash copy (which feeds the keepalive per row).
+ * Pad only, with the watchdog widened around it. One try per insertion:
+ * a card that fails has to be reseated.
+ * @return true if a card is mounted.
+ */
+bool logger_card_mount();
 
 /**
  * After a mid-flight watchdog reset, instead of logger_init(): bring the

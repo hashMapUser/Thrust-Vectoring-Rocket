@@ -25,6 +25,10 @@
 //    M — Magnetometer calibration (rotate ~50 s, then 'Y' to save to EEPROM)
 //    C — Pyro continuity test (LEDs as visual aid, pyro battery must be live)
 //    F — Pyro fire test (bench load only; SW401 + continuity + typed FIRE + countdown)
+//    T — Toss test: throw ~6 ft, flight FSM detects launch/apogee, deploys main (dry or bench load), landing
+//    V — Last toss result again (report + trace) — e.g. after an untethered run
+//  The toss build (pio run -e toss) also runs live tosses on its own when
+//  no USB terminal connects at boot — see TEST T below.
 //    A — ARM_SENSE readout (plain vs pull-down, then live as flight until a key)
 //    U — USB log dump (RAM buffer -> Serial CSV, no SD card needed)
 //    R — Reset / reprint menu
@@ -50,6 +54,7 @@
 #include "buzzer.h"
 #include "pyro.h"
 #include "flash.h"
+#include "toss_fsm.h"   // test T: the flight FSM rebuilt with toss-sized gates
 
 extern "C" const buzzer_hal_t BUZZER_HAL_TEENSY;
 
@@ -2389,6 +2394,610 @@ static void test_pyro_fire() {
 }
 
 // ============================================================
+//  TEST T — Toss: launch -> apogee -> deploy -> landing
+//  Throw the flight computer (or the rocket) ~6 ft straight up, nose up,
+//  and catch it. The real sensors run through the flight loop's own
+//  estimation chain (IMU -> attitude filter -> vertical accel -> altitude
+//  estimator, the pad-still accel calibration and the pad-rest re-sync),
+//  into the flight state machine — src/flight_sm.cpp itself, rebuilt by
+//  src/toss_fsm.cpp with only the altitude/speed/time gates scaled down
+//  to toss size. The deploy follows main_control_loop.cpp: fire on
+//  entering MAIN, retry every tick until fired, pyro_update() every tick.
+//
+//  From the menu (T): D = dry run — nothing drives a pyro pin; the red LED
+//  and a tone mark the moment the main would fire. L = live — PYRO1 fires
+//  through pyro_fire_main(), gated like test F (power at the load, typed
+//  FIRE).
+//
+//  Untethered (the toss build, pio run -e toss): with no USB terminal at
+//  boot, runs start on their own, one after another, live. SW401 is the
+//  interlock, as in flight — open, nothing can fire. A fire also needs
+//  SW401 to have been opened and closed since power-up or since the last
+//  fire (the flight firmware's seen_disarmed rule, plus one fire per
+//  arming here so a spent load is replaced before the next one):
+//    white LED  off = SW401 open · blinking = closed, cycle it to arm ·
+//               solid = armed, the next deploy fires PYRO1
+//    green LED  solid = pad rest latched, ready to throw
+//    red + tone the deploy (fired, or would have been)
+//    after landing: locator, then 2 chirps = PASS / 3 long tones = FAIL,
+//    3 red blinks = not saved (no SD card); then the next run starts.
+//  Each run is written to the SD card as TOSS_NNN.TXT (report + trace).
+//  Plug in USB and send any key to get the menu; V re-prints the last run.
+//
+//  Loads: a bulb/resistor, or a loose e-match NOT in a charge. Never a
+//  charge — the board is in your hand or over your head when it fires.
+//
+//  What a toss can't cover: the flight-size thresholds themselves (the
+//  simulation build, flight_sim, flies those), real ejection (do a
+//  ground ejection test), and the IMU-fault / watchdog-resume paths.
+// ============================================================
+#define TOSS_LOOP_US          8000     // 125 Hz — LOOP_INTERVAL_US in main_control_loop.cpp
+#define TOSS_TRACE_LEN        768      // samples kept, ~6 s at 125 Hz
+#define TOSS_TRACE_AFTER_MS   2000     // recording freezes this long after the deploy
+#define TOSS_PEAK_AFTER_MS    1000     // peak search runs on this long after the deploy
+#define TOSS_SHOW_MS          600      // red LED + tone at the deploy
+#define TOSS_SEED_SAMPLES     25       // ATTITUDE_SEED_SAMPLES in main_control_loop.cpp
+#define TOSS_LOCATOR_MS       3000     // locator pattern played after LANDED
+#define TOSS_LATE_DROP_M      0.5f     // a deploy further than this below the peak is flagged
+#define TOSS_ARM_DEBOUNCE_MS  100      // ARM_DEBOUNCE_MS in main_control_loop.cpp
+#define TOSS_GROUND_RETRY_MS  1000     // untethered: wait between ground-reference attempts
+#define TOSS_RESULT_MS        2500     // untethered: PASS/FAIL pattern length
+#define TOSS_NEXT_RUN_MS      3000     // untethered: pause before the next run
+#define TOSS_SD_MAX_FILES     999
+
+// Flight attitude filter calls the flight loop makes that the other tests don't.
+void  mahrs_set_phase(FlightState phase);
+float mahrs_vertical_accel_g(const LSM6DSOX_Data *imu);
+
+typedef struct {
+    uint32_t t_ms;
+    uint8_t  state;
+    float    accel_up_g, accel_vert_g, accel_mag_g, gyro_dps;
+    float    alt_m, vel_ms, baro_alt_m;
+} TossSample;
+
+static TossSample toss_trace[TOSS_TRACE_LEN];
+
+typedef struct { bool seen; uint32_t t_ms; float alt_m; float vel_ms; } TossEvent;
+
+// Everything the report needs, kept after the run so V can re-print it.
+typedef struct {
+    bool        valid;           // a run has finished since boot
+    uint16_t    run;             // untethered run number; 0 = started from the menu
+    bool        live;            // the pyro pin could be driven
+    bool        fired;           // PYRO1 actually fired
+    bool        not_rearmed;     // live deploy reached, but SW401 hadn't been cycled — nothing driven
+    bool        aborted, quit, tracking_peak;
+    uint8_t     false_triggers;
+    uint32_t    launch_trig_ms, deploy_ms, peak_ms;
+    float       deploy_alt, peak_alt, base;
+    const char *apogee_reason;
+    TossEvent   ev[STATE_ABORT + 1];
+    uint16_t    head, count;
+    char        sd_name[16];     // where it was saved; empty if not
+} TossResult;
+
+static TossResult toss_last;
+
+// SW401, debounced as main_control_loop.cpp does. toss_rearmed: opened and
+// then closed since power-up or since the last live fire.
+static bool     toss_arm_now = false, toss_arm_raw_prev = false;
+static bool     toss_seen_open = false, toss_rearmed = false;
+static uint32_t toss_arm_edge_ms = 0;
+
+static void toss_arm_poll(uint32_t now_ms) {
+    bool raw = arm_counts_to_v(analogRead(PIN_ARM_SENSE)) > BENCH_ARM_SENSE_ARMED_V;
+    if (raw != toss_arm_raw_prev) { toss_arm_raw_prev = raw; toss_arm_edge_ms = now_ms; }
+    if (raw != toss_arm_now && now_ms - toss_arm_edge_ms >= TOSS_ARM_DEBOUNCE_MS) {
+        toss_arm_now = raw;
+        if (!raw)                toss_seen_open = true;
+        else if (toss_seen_open) toss_rearmed   = true;
+    }
+}
+
+static void toss_show_arm(uint32_t now_ms) {
+    bool on = toss_arm_now && (toss_rearmed || ((now_ms / 125) & 1));
+    digitalWriteFast(PIN_LED_WHITE, on ? HIGH : LOW);
+}
+
+static void toss_play(buzzer_pattern_t p, uint32_t ms) {
+    buzzer_t b;
+    buzzer_init(&b, &BUZZER_HAL_TEENSY, PIN_BUZZER, BUZZER_FREQ_HZ);
+    buzzer_set(&b, p);
+    uint32_t t0 = millis();
+    while (millis() - t0 < ms) { buzzer_update(&b); toss_arm_poll(millis()); toss_show_arm(millis()); }
+    buzzer_off(&b);
+}
+
+// --- Report ---------------------------------------------------
+
+static void toss_print_event(Print &o, const char *name, const TossEvent &e, uint32_t t0, float base_m) {
+    o.print(F("    ")); o.print(name);
+    if (!e.seen) { o.println(F("-  not reached")); return; }
+    o.print(F("T+")); o.print((int32_t)(e.t_ms - t0));
+    o.print(F(" ms   alt ")); o.print(e.alt_m - base_m, 2);
+    o.print(F(" m   vel ")); o.print(e.vel_ms, 2); o.println(F(" m/s"));
+}
+
+static void toss_print_threshold(Print &o, const char *name, float flight, float toss, uint8_t digits) {
+    o.print(F("    ")); o.print(name);
+    o.print(flight, digits); o.print(F("  ->  ")); o.println(toss, digits);
+}
+
+static void toss_print_thresholds(Print &o) {
+    o.println(F("  The flight FSM with toss-sized gates (flight -> toss):"));
+    toss_print_threshold(o, "Launch accel hold [ms]       ", LAUNCH_ACCEL_MS,               toss::LAUNCH_ACCEL_MS_TOSS, 0);
+    toss_print_threshold(o, "Liftoff altitude gain [m]    ", LAUNCH_ALT_DELTA_M,            toss::LAUNCH_ALT_DELTA_M_TOSS, 1);
+    toss_print_threshold(o, "Flight-proof speed [m/s]     ", MIN_FLIGHT_VELOCITY_MS,        toss::MIN_FLIGHT_VELOCITY_MS_TOSS, 1);
+    toss_print_threshold(o, "Coast before apogee [ms]     ", COAST_APOGEE_MIN_MS,           toss::COAST_APOGEE_MIN_MS_TOSS, 0);
+    toss_print_threshold(o, "Apogee baro drop [m]         ", APOGEE_BARO_DROP_M,            toss::APOGEE_BARO_DROP_M_TOSS, 1);
+    toss_print_threshold(o, "Apogee timeout [ms]          ", APOGEE_TIMEOUT_FROM_LAUNCH_MS, toss::APOGEE_TIMEOUT_FROM_LAUNCH_MS_TOSS, 0);
+    o.println(F("  Everything else - pad rest, the 1.8 g launch threshold, burnout, apogee"));
+    o.println(F("  logic, the deploy and landing detection - is the flight code as it flies."));
+}
+
+// PASS/FAIL and why; *note is an extra remark or nullptr.
+static bool toss_verdict(const TossResult &r, const char **msg, const char **note) {
+    *note = r.quit ? "Stopped from the keyboard" : nullptr;
+    if (r.aborted) { *msg = "FSM aborted - IMU fault on the pad"; return false; }
+    if (!r.deploy_ms) {
+        if (!r.launch_trig_ms)            *msg = "No launch trigger - the throw never read 1.8 g along the airframe for 50 ms, or pad rest wasn't latched (green LED) first";
+        else if (!r.ev[STATE_POWERED].seen) *msg = "Launch never confirmed - the altitude estimate didn't gain 0.5 m within 1 s of the trigger";
+        else if (!r.ev[STATE_APOGEE].seen)  *msg = "No apogee detected";
+        else                                *msg = "Reached MAIN but the main never fired";
+        return false;
+    }
+    if (r.ev[STATE_APOGEE].seen && r.apogee_reason[0] == 'T') {
+        *msg = "Deployed by the TIMEOUT backstop - velocity and baro apogee detection both missed the top";
+        return false;
+    }
+    if ((int32_t)(r.deploy_ms - r.peak_ms) < 0) { *msg = "Deployed BEFORE the estimated peak - still climbing"; return false; }
+    if (r.not_rearmed) {
+        *msg = "Deploy detected at the top, but PYRO1 NOT fired - SW401 wasn't cycled (open, then close) since power-up / the last fire";
+        return false;
+    }
+    if (r.peak_alt - r.deploy_alt > TOSS_LATE_DROP_M)
+        *note = "Deploy came late - further below the peak than expected for a toss; check the trace";
+    *msg = r.ev[STATE_LANDED].seen ? "Launch, apogee, deploy and landing all detected in order"
+                                   : "Launch, apogee and deploy detected in order (landing not reached - stopped early)";
+    return true;
+}
+
+static uint32_t toss_t0(const TossResult &r) {
+    if (r.launch_trig_ms) return r.launch_trig_ms;
+    if (!r.count) return 0;
+    return toss_trace[(r.count < TOSS_TRACE_LEN) ? 0 : r.head].t_ms;
+}
+
+static void toss_report(Print &o, const TossResult &r) {
+    o.println();
+    o.print(F("  TOSS RESULT"));
+    if (r.run) { o.print(F(" - untethered run ")); o.print(r.run); }
+    o.println();
+    o.print(F("  Output: "));
+    if (!r.live)            o.println(F("dry run (no pyro pin driven)"));
+    else if (r.fired)       o.println(F("LIVE - PYRO1 fired"));
+    else if (r.not_rearmed) o.println(F("LIVE - PYRO1 NOT fired (SW401 not cycled)"));
+    else                    o.println(F("LIVE - PYRO1 not fired"));
+    toss_print_thresholds(o);
+
+    uint32_t t0 = toss_t0(r);
+    o.println(F("  Timeline (from the launch accel trigger; altitudes above the hold point):"));
+    o.print(F("    Launch trigger        ")); o.println(r.launch_trig_ms ? F("T+0 ms") : F("-  never"));
+    toss_print_event(o, "POWERED (liftoff)     ", r.ev[STATE_POWERED], t0, r.base);
+    toss_print_event(o, "COAST (burnout)       ", r.ev[STATE_COAST],   t0, r.base);
+    toss_print_event(o, "APOGEE                ", r.ev[STATE_APOGEE],  t0, r.base);
+    toss_print_event(o, "MAIN (deploy)         ", r.ev[STATE_MAIN],    t0, r.base);
+    toss_print_event(o, "LANDED                ", r.ev[STATE_LANDED],  t0, r.base);
+    if (r.false_triggers) { o.print(F("    Rejected launch triggers before this: ")); o.println(r.false_triggers); }
+    if (r.ev[STATE_APOGEE].seen) { o.print(F("    Apogee by: ")); o.println(r.apogee_reason); }
+    if (r.tracking_peak) {
+        o.print(F("    Estimated peak: ")); o.print(r.peak_alt - r.base, 2);
+        o.print(F(" m above the hold point, T+")); o.print((int32_t)(r.peak_ms - t0)); o.println(F(" ms"));
+    }
+    if (r.deploy_ms) {
+        o.print(F("    Deploy: ")); o.print((int32_t)(r.deploy_ms - r.peak_ms));
+        o.print(F(" ms after the peak, ")); o.print(r.peak_alt - r.deploy_alt, 2); o.println(F(" m below it"));
+    }
+
+    const char *msg, *note;
+    bool ok = toss_verdict(r, &msg, &note);
+    o.print(ok ? F("  [PASS] ") : F("  [FAIL] ")); o.println(msg);
+    if (note) { o.print(F("  [INFO] ")); o.println(note); }
+}
+
+static void toss_trace_csv(Print &o, const TossResult &r) {
+    uint32_t t0 = toss_t0(r);
+    o.println(F("t_ms,state,accel_up_g,accel_vert_g,accel_mag_g,gyro_dps,alt_m,vel_ms,baro_alt_m"));
+    uint16_t start = (r.count < TOSS_TRACE_LEN) ? 0 : r.head;
+    for (uint16_t i = 0; i < r.count; i++) {
+        const TossSample &s = toss_trace[(start + i) % TOSS_TRACE_LEN];
+        o.print((int32_t)(s.t_ms - t0)); o.print(',');
+        o.print(s.state);                o.print(',');
+        o.print(s.accel_up_g, 3);        o.print(',');
+        o.print(s.accel_vert_g, 3);      o.print(',');
+        o.print(s.accel_mag_g, 3);       o.print(',');
+        o.print(s.gyro_dps, 1);          o.print(',');
+        o.print(s.alt_m, 3);             o.print(',');
+        o.print(s.vel_ms, 3);            o.print(',');
+        o.println(s.baro_alt_m, 3);
+    }
+}
+
+// Report + trace to the next free TOSS_NNN.TXT. False if no card / full.
+static bool toss_save_sd(TossResult *r) {
+    r->sd_name[0] = '\0';
+    if (!_bench_sd.begin(BENCH_SD_CONFIG)) return false;
+    char name[16];
+    unsigned n;
+    for (n = 1; n <= TOSS_SD_MAX_FILES; n++) {
+        snprintf(name, sizeof(name), "TOSS_%03u.TXT", n);
+        if (!_bench_sd.exists(name)) break;
+    }
+    bool ok = false;
+    if (n <= TOSS_SD_MAX_FILES) {
+        FsFile f = _bench_sd.open(name, O_WRONLY | O_CREAT | O_TRUNC);
+        if (f) {
+            toss_report(f, *r);
+            f.println(F("-----BEGIN TOSS CSV-----"));
+            toss_trace_csv(f, *r);
+            f.println(F("-----END TOSS CSV-----"));
+            ok = f.close();
+            if (ok) strcpy(r->sd_name, name);
+        }
+    }
+    _bench_sd.end();
+    return ok;
+}
+
+// --- One run --------------------------------------------------
+
+// Brings the sensors up, waits for pad rest and a toss, runs it through
+// landing, and fills *r. live: PYRO1 may be driven. run != 0: untethered —
+// fires need toss_rearmed, the ground reference retries until it's still,
+// and the white LED shows SW401. Returns false if it couldn't start.
+static bool toss_run(bool live, uint16_t run, TossResult *r) {
+    const bool untethered = (run != 0);
+    memset(r, 0, sizeof(*r));
+    r->run = run;
+    r->live = live;
+    r->apogee_reason = "-";
+    r->peak_alt = -1e9f;
+    r->deploy_alt = NAN;
+
+    pinMode(PIN_LED_GREEN, OUTPUT); digitalWrite(PIN_LED_GREEN, LOW);   // flight_sm.cpp flashes it on pad rest
+    pinMode(PIN_LED_RED,   OUTPUT); digitalWrite(PIN_LED_RED,   LOW);
+    pinMode(PIN_LED_WHITE, OUTPUT); digitalWrite(PIN_LED_WHITE, LOW);
+    analogReadResolution(12);
+    pinMode(PIN_ARM_SENSE,   INPUT_PULLDOWN);   // as flight
+    pinMode(PIN_PYRO1_SENSE, INPUT);
+    pinMode(PIN_PYRO2_SENSE, INPUT);
+
+    PyroState pyro;
+    pyro_init(&pyro);            // fire pins LOW before their drivers are enabled
+    if (live) {
+        pyro_arm(&pyro);         // as setup() in the flight firmware
+        pyro_clear_fired(&pyro); // as the SW401 arming edge — a stale flag would block the fire
+    }
+
+    // --- Sensors and estimators, brought up as main_control_loop.cpp's setup() does ---
+    if (!lps22hb_init()) { fail("LPS22HB not responding - the toss needs the baro (liftoff confirm, apogee backstop)"); pyro_safe_all(&pyro); return false; }
+    if (!lsm6dsox_init()) { fail("LSM6DSOX init failed - check SPI wiring"); pyro_safe_all(&pyro); return false; }
+    GyroBias gyro_bias;
+    if (!lsm6dsox_load_bias(&gyro_bias))
+        info("No saved gyro bias (zeroed) - if pad rest won't latch, calibrate the gyro in the flight firmware ('G')");
+
+    AltEstimator alt_est;
+    while (true) {
+        info("Ground reference - hold the board still...");
+        float samples_hpa[ALT_GROUND_SAMPLES];
+        float ground_hpa;
+        if (lps22hb_read_samples(ALT_GROUND_SAMPLES, samples_hpa) &&
+            alt_ground_mean(samples_hpa, ALT_GROUND_SAMPLES, &ground_hpa, nullptr, nullptr)) {
+            alt_init(&alt_est, ground_hpa);
+            break;
+        }
+        if (!untethered || Serial.available()) {
+            fail("Baro ground reference failed - board moving or baro glitching; try again");
+            pyro_safe_all(&pyro);
+            if (live) pyro_clear_fired(&pyro);
+            return false;
+        }
+        digitalWrite(PIN_LED_RED, HIGH); delay(100); digitalWrite(PIN_LED_RED, LOW);
+        delay(TOSS_GROUND_RETRY_MS);
+    }
+
+    mahrs_init();
+    {
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        int   n  = 0;
+        for (int i = 0; i < TOSS_SEED_SAMPLES; i++) {
+            LSM6DSOX_Data s;
+            lsm6dsox_read(&s, &gyro_bias);
+            lsm6dsox_to_body(&s);
+            if (s.valid) { sx += s.ax; sy += s.ay; sz += s.az; n++; }
+            delay(2);
+        }
+        if (n > 0) mahrs_seed_from_accel(sx / n, sy / n, sz / n);
+    }
+    mahrs_set_phase(STATE_IDLE);
+
+    FlightSM fsm;
+    toss_fsm_init(&fsm);
+
+    Serial.println();
+    Serial.println(F("  1. Hold it NOSE UP and still in your hand until the green LED comes on"));
+    Serial.println(F("     (pad rest, 2 s). Moving it for over 0.5 s resets that - hold still again."));
+    Serial.println(F("  2. Throw it straight up ~6 ft in one smooth motion, little spin. Catch it."));
+    Serial.println(F("  3. Set it down (or hold it still) for 5 s - landing detection."));
+    Serial.println(F("  Send any key to stop. A rejected launch just goes back to step 1."));
+    Serial.println();
+
+    // --- The loop: main_control_loop.cpp sections 2-6, for what a toss exercises ---
+    bool     pad_still_prev = false, pad_rest_prev = false, detect_prev = false, ready_prev = false;
+    bool     deploy_done = false, block_said = false, frozen = false;
+    uint32_t show_until = 0;
+
+    while (Serial.available()) Serial.read();
+    uint32_t last_us = micros();
+    while (true) {
+        if (Serial.available()) { r->quit = true; break; }
+        uint32_t now_us = micros();
+        if (now_us - last_us < TOSS_LOOP_US) continue;
+        float dt = (now_us - last_us) * 1e-6f;
+        last_us = now_us;
+        uint32_t now_ms = millis();
+
+        // 2. Sensors
+        LSM6DSOX_Data imu;
+        lsm6dsox_read(&imu, &gyro_bias);
+        lsm6dsox_to_body(&imu);
+        LPS22HB_Data baro;
+        lps22hb_read(&baro);
+
+        // 3. Estimation
+        float accel_up_g    = -imu.ax;
+        float accel_mag_g   = sqrtf(imu.ax*imu.ax + imu.ay*imu.ay + imu.az*imu.az);
+        float gyro_rate_dps = sqrtf(imu.gx*imu.gx + imu.gy*imu.gy + imu.gz*imu.gz);
+        mag_data no_mag = {};       // no heading correction — doesn't change vertical accel
+        mahrs_tick(&imu, &no_mag);
+        float accel_vert_g = mahrs_vertical_accel_g(&imu);
+
+        {
+            bool pad_still = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
+                             fsm.pad_rest_start_ms != 0;
+            if (pad_still && !pad_still_prev) alt_calibrate_reset(&alt_est);
+            if (pad_still) alt_calibrate_sample(&alt_est, accel_vert_g);
+            pad_still_prev = pad_still;
+        }
+        alt_update(&alt_est, baro.valid ? baro.pressure_pa / 100.0f : NAN, accel_vert_g, dt);
+
+        // 4. State machine
+        toss_fsm_update(&fsm, accel_up_g, alt_est.velocity_ms,
+                        accel_mag_g, gyro_rate_dps, alt_est.altitude_m, imu.valid);
+
+        {
+            bool pad_rest_now = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
+                                fsm.pad_rest_satisfied;
+            if (pad_rest_now && !pad_rest_prev) {
+                if (alt_calibrate_finish(&alt_est)) toss_fsm_set_pad_rest_baseline(&fsm, alt_est.altitude_m);
+                else Serial.println(F("  [INFO] Accel calibration rejected (not upright/still) - bias learned from the baro"));
+                Serial.println(F("  >>> READY - THROW IT <<<"));
+            }
+            pad_rest_prev = pad_rest_now;
+        }
+
+        bool detect = fsm.launch_detect_ms != 0;
+        if (detect && !detect_prev) r->launch_trig_ms = now_ms;
+        if (!detect && detect_prev && (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED)) {
+            r->false_triggers++;
+            r->launch_trig_ms = 0;
+            Serial.print(F("  [INFO] Launch rejected (reason in the [FSM] line above) - altitude gain at that point "));
+            Serial.print(alt_est.altitude_m - fsm.pad_rest_baseline_alt_m, 2);
+            Serial.println(F(" m. Throw higher / straighter; hold still nose up to re-arm."));
+        }
+        detect_prev = detect;
+
+        float alt = alt_est.altitude_m, vel = alt_est.velocity_ms;
+
+        // The deploy, as main_control_loop.cpp: on entry to MAIN, then every tick until fired.
+        auto fire_main = [&]() {
+            if (live && (!untethered || toss_rearmed)) {
+                pyro_fire_main(&pyro, alt);              // the flight call; declines below the floor, retried next tick
+                if (!pyro.main_fired) return;
+                r->fired = true;
+                if (untethered) toss_rearmed = false;    // the next fire needs SW401 cycled (load replaced)
+            } else {
+                if (alt < PYRO_MAIN_MIN_ALT_M) {         // the same floor pyro_fire_main() applies
+                    if (!block_said) Serial.println(F("[PYRO] Main fire blocked - altitude below PYRO_MAIN_MIN_ALT_M (retrying)"));
+                    block_said = true;
+                    return;
+                }
+                r->not_rearmed = live;
+                Serial.println(live ? F("[PYRO] MAIN NOT FIRED - SW401 not cycled since power-up / the last fire")
+                                    : F("[PYRO] MAIN WOULD FIRE NOW (dry run - pin not driven)"));
+            }
+            deploy_done   = true;
+            r->deploy_ms  = now_ms;
+            r->deploy_alt = alt;
+            digitalWrite(PIN_LED_RED, HIGH);
+            BUZZER_HAL_TEENSY.tone_on(PIN_BUZZER, BUZZER_FREQ_HZ);
+            show_until = now_ms + TOSS_SHOW_MS;
+        };
+
+        if (toss_fsm_state_changed(&fsm)) {
+            mahrs_set_phase(fsm.state);
+            r->ev[fsm.state] = { true, now_ms, alt, vel };
+            switch (fsm.state) {
+                case STATE_POWERED:
+                    r->tracking_peak = true; r->peak_alt = alt; r->peak_ms = now_ms;
+                    break;
+                case STATE_APOGEE:
+                    // Which branch fired, re-evaluated exactly as fsm_update() just did.
+                    if (!fsm.resumed && !fsm.imu_fault && vel <= 0.0f)                    r->apogee_reason = "velocity crossed zero";
+                    else if (fsm.peak_altitude_m - alt >= toss::APOGEE_BARO_DROP_M_TOSS) r->apogee_reason = "baro drop from peak";
+                    else                                                                 r->apogee_reason = "TIMEOUT backstop";
+                    break;
+                case STATE_MAIN:
+                    fire_main();
+                    break;
+                case STATE_LANDED:
+                    Serial.println(F("  [INFO] Flight firmware would now: disable servos, write the log to SD, sound the locator"));
+                    break;
+                case STATE_ABORT:
+                    r->aborted = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        // 6. Housekeeping
+        if (fsm.state == STATE_MAIN && !deploy_done) fire_main();
+        if (live) pyro_update(&pyro);
+        if (show_until && (int32_t)(now_ms - show_until) >= 0) {
+            digitalWrite(PIN_LED_RED, LOW);
+            BUZZER_HAL_TEENSY.tone_off(PIN_BUZZER);
+            show_until = 0;
+        }
+
+        // Indicators: green solid while ready to throw; white = SW401 (untethered)
+        bool ready = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
+                     fsm.pad_rest_satisfied && fsm.launch_detect_ms == 0;
+        if (ready || ready_prev) digitalWriteFast(PIN_LED_GREEN, ready ? HIGH : LOW);
+        ready_prev = ready;
+        if (untethered) { toss_arm_poll(now_ms); toss_show_arm(now_ms); }
+
+        // Report bookkeeping: the estimated peak, and the trace ring
+        if (r->tracking_peak && (r->deploy_ms == 0 || now_ms - r->deploy_ms < TOSS_PEAK_AFTER_MS) &&
+            alt > r->peak_alt) {
+            r->peak_alt = alt; r->peak_ms = now_ms;
+        }
+        if (!frozen) {
+            TossSample &s = toss_trace[r->head];
+            s = { now_ms, (uint8_t)fsm.state, accel_up_g, accel_vert_g, accel_mag_g, gyro_rate_dps,
+                  alt, vel, alt_est.baro_altitude_m };
+            r->head = (r->head + 1) % TOSS_TRACE_LEN;
+            if (r->count < TOSS_TRACE_LEN) r->count++;
+            if (r->deploy_ms && now_ms - r->deploy_ms >= TOSS_TRACE_AFTER_MS) frozen = true;
+        }
+
+        if (fsm.state == STATE_LANDED || r->aborted) break;
+    }
+
+    // --- Safe everything; leave EEPROM as an unflown board (see test F) ---
+    digitalWrite(PIN_LED_RED, LOW);
+    digitalWrite(PIN_LED_GREEN, LOW);
+    BUZZER_HAL_TEENSY.tone_off(PIN_BUZZER);
+    pyro_safe_all(&pyro);
+    if (live) { pyro_clear_fired(&pyro); info("Fired flags cleared - EEPROM left as an unflown board"); }
+    while (Serial.available()) Serial.read();
+
+    r->base  = fsm.pad_rest_baseline_alt_m;
+    r->valid = true;
+    if (fsm.state == STATE_LANDED) toss_play(BUZZ_LOCATOR, TOSS_LOCATOR_MS);
+    return true;
+}
+
+// --- Menu entry points ----------------------------------------
+
+static void toss_print_trace_serial(const TossResult &r) {
+    Serial.println(F("-----BEGIN TOSS CSV-----"));
+    toss_trace_csv(Serial, r);
+    Serial.println(F("-----END TOSS CSV-----"));
+}
+
+static void test_toss() {
+    print_banner("TEST T: Toss - launch, apogee, deploy, landing (flight state machine)");
+    toss_print_thresholds(Serial);
+    Serial.println();
+    Serial.println(F("  D = dry run (no pyro output - red LED + tone mark the deploy)"));
+    Serial.println(F("  L = live: fire PYRO1 (main) into a bench load - bulb/resistor or a loose"));
+    Serial.println(F("      e-match NOT in a charge. NEVER with a charge loaded."));
+    Serial.println(F("  anything else cancels"));
+    while (Serial.available()) Serial.read();
+    int mode = wait_key();
+    if (mode != 'D' && mode != 'L') { info("Cancelled"); return; }
+    const bool live = (mode == 'L');
+
+    // --- Live only: the same power-at-the-load gate and typed FIRE as test F ---
+    if (live) {
+        analogReadResolution(12);
+        PyroState pyro;
+        pyro_init(&pyro);        // fire pins driven LOW before anything else
+        pinMode(PIN_PYRO1_SENSE, INPUT);
+        float sense_v = avg_pin_v(PIN_PYRO1_SENSE);
+        Serial.print(F("  PYRO1 continuity sense: ")); Serial.print(sense_v, 2);
+        Serial.print(F(" V -> pack at the load ")); Serial.print(sense_v / PYRO_CONT_DIVIDER_RATIO, 2);
+        Serial.println(F(" V"));
+        if (sense_v < PYRO_TEST_MIN_SENSE_V) {
+            fail("No pyro power at the PYRO1 load - connect the pyro battery, close SW401 and connect "
+                 "the bench load, then re-run T (or use D for a dry run)");
+            return;
+        }
+        Serial.println(F("  Type FIRE (capitals) to let this toss fire PYRO1 - anything else cancels (30 s)."));
+        while (Serial.available()) Serial.read();
+        if (!read_fire_word()) { info("Cancelled - nothing will fire"); return; }
+    }
+
+    if (!toss_run(live, 0, &toss_last)) return;
+    toss_report(Serial, toss_last);
+    if (toss_save_sd(&toss_last)) { Serial.print(F("  [INFO] Saved to the SD card as ")); Serial.println(toss_last.sd_name); }
+    else info("Not saved - no SD card. V re-prints this run until power-off");
+
+    if (toss_last.count == 0) return;
+    Serial.println(F("  P = print the trace as CSV (last ~6 s, freezes 2 s after the deploy), anything else finishes"));
+    if (wait_key() == 'P') toss_print_trace_serial(toss_last);
+}
+
+// V — the last toss again, from RAM (an untethered run, or one whose
+// report went out while the USB link was down).
+static void test_toss_view() {
+    print_banner("TEST V: Last toss result");
+    if (!toss_last.valid) { info("No toss has finished since power-up"); return; }
+    toss_report(Serial, toss_last);
+    if (toss_last.sd_name[0]) { Serial.print(F("  [INFO] Saved to the SD card as ")); Serial.println(toss_last.sd_name); }
+    else info("Not on the SD card");
+    toss_print_trace_serial(toss_last);
+}
+
+#ifdef TOSS_UNTETHERED
+// The toss build with no USB terminal: live runs back to back, each saved
+// to SD, until power-off — or until a key arrives over USB (then: menu).
+static void toss_untethered() {
+    pinMode(PIN_LED_RED,   OUTPUT); digitalWrite(PIN_LED_RED,   LOW);
+    pinMode(PIN_LED_WHITE, OUTPUT); digitalWrite(PIN_LED_WHITE, LOW);
+    analogReadResolution(12);
+    pinMode(PIN_ARM_SENSE, INPUT_PULLDOWN);
+    { PyroState p; pyro_init(&p); }   // fire pins LOW first
+    toss_play(BUZZ_BOOT, 500);
+
+    for (uint16_t run = 1; ; run++) {
+        bool ok = toss_run(true, run, &toss_last);
+        if (toss_last.quit || (!ok && Serial.available())) break;
+        if (ok) {
+            const char *msg, *note;
+            bool pass = toss_verdict(toss_last, &msg, &note);
+            toss_report(Serial, toss_last);
+            bool saved = toss_save_sd(&toss_last);
+            toss_play(pass ? BUZZ_SELFTEST_PASS : BUZZ_SELFTEST_FAIL, TOSS_RESULT_MS);
+            if (!saved) {
+                for (int i = 0; i < 3; i++) { digitalWrite(PIN_LED_RED, HIGH); delay(150); digitalWrite(PIN_LED_RED, LOW); delay(150); }
+            }
+        } else {
+            toss_play(BUZZ_SELFTEST_FAIL, TOSS_RESULT_MS);
+        }
+        uint32_t t0 = millis();
+        while (millis() - t0 < TOSS_NEXT_RUN_MS) { toss_arm_poll(millis()); toss_show_arm(millis()); }
+        if (Serial.available()) break;
+    }
+    while (Serial.available()) Serial.read();
+    digitalWrite(PIN_LED_WHITE, LOW);
+    info("Untethered toss stopped - menu below. V shows the last run.");
+}
+#endif
+
+// ============================================================
 //  TEST H — Barometer Lift-Height Test
 //  Captures a baseline pressure, prompts you to physically lift the
 //  barometer, then 2.5 s later averages a second reading while you hold
@@ -2572,6 +3181,8 @@ static void print_menu() {
     Serial.println(F("║  M - Magnetometer calibration (~50 s)    ║"));
     Serial.println(F("║  C - Pyro continuity (LED visual aid)    ║"));
     Serial.println(F("║  F - Pyro FIRE test (bench load only)    ║"));
+    Serial.println(F("║  T - Toss test: apogee -> deploy (FSM)   ║"));
+    Serial.println(F("║  V - Last toss result + trace            ║"));
     Serial.println(F("║  A - ARM_SENSE readout (pin 24)          ║"));
     Serial.println(F("║  U - USB log dump (no SD needed)         ║"));
     Serial.println(F("║  R - Reprint this menu                   ║"));
@@ -2605,6 +3216,9 @@ void setup() {
     SPI2.endTransaction();
     delayMicroseconds(30);
 
+#ifdef TOSS_UNTETHERED
+    if (!Serial) toss_untethered();   // no USB terminal: on battery, tossing — runs until a key arrives over USB
+#endif
     print_menu();
 }
 
@@ -2631,6 +3245,8 @@ void loop() {
         case 'M': case 'm': test_mag_calibrate(); break;
         case 'C': case 'c': test_pyro_continuity(); break;
         case 'F': case 'f': test_pyro_fire(); break;
+        case 'T': case 't': test_toss(); break;
+        case 'V': case 'v': test_toss_view(); break;
         case 'A': case 'a': test_arm_sense(); break;
         case 'U': case 'u': test_usb_dump(); break;
         case 'R': case 'r': print_menu(); break;

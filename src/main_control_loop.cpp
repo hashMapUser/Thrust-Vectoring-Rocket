@@ -480,6 +480,21 @@ void loop() {
         arm_prev = arm_now;
     }
 
+    // ── 1b. SD CARD HOT-SWAP ───────────────────────────────────
+    // Without this the card was only mounted at boot: one pulled and put
+    // back before arming was never re-initialised, so nothing reached it.
+    // Removal is handled inside logger_card_poll(). Mounting blocks (up to
+    // ~2 s for a bad card, longer to copy a waiting flight from flash), so
+    // it only happens disarmed on the pad, with the watchdog widened
+    // around it. A card inserted while armed waits until the switch opens.
+    if (logger_card_poll() && fsm.state == STATE_IDLE && fsm.launch_detect_ms == 0) {
+        watchdog_start(30000);
+        logger_card_mount();
+        watchdog_start(500);
+        last_loop_time = micros();   // skip this tick: its dt would span the stall
+        return;
+    }
+
     // Serial commands
     if (Serial.available()) {
         char c = Serial.read();

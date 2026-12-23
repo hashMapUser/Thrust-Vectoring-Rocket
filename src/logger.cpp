@@ -74,6 +74,15 @@ static uint32_t   _flight_epoch_ms  = 0;
 // ============================================================
 static bool _sd_ready  = false;
 static bool _finalized = false;
+
+// Card detect (PIN_SD_CD): the socket's switch closes to GND with a card
+// in. Debounced so a card wiggling in the socket isn't a remove/insert.
+#define SD_CD_PRESENT_LEVEL  LOW
+#define SD_CD_DEBOUNCE_MS    500
+static bool     _cd_raw_prev   = false;
+static uint32_t _cd_edge_ms    = 0;
+static bool     _cd_present    = false;   // debounced
+static bool     _mount_pending = false;   // card inserted, not mounted yet
 static char _csv_name[20];
 static char _log_name[20];
 static void (*_keepalive)() = nullptr;
@@ -435,23 +444,22 @@ static void ram_reset() {
     _flight_epoch_ms = 0;
 }
 
-bool logger_init() {
-    ram_reset();
-    flog_bring_up();
+static bool cd_read_raw() {
+    return digitalRead(PIN_SD_CD) == SD_CD_PRESENT_LEVEL;
+}
 
-    pinMode(PIN_SD_CS, OUTPUT);
-    digitalWrite(PIN_SD_CS, HIGH);
-
-    SPI1.setMISO(PIN_SD_MISO);
-    SPI1.setMOSI(PIN_SD_MOSI);
-    SPI1.setSCK(PIN_SD_SCK);
-
+// Mount the card, pick this flight's file names, and copy over a flight
+// still waiting in flash. Blocks: SdFat's init can take up to 2 s on a bad
+// card, and the flash copy feeds the keepalive per row.
+static bool sd_mount() {
+    _mount_pending = false;
     if (!_sd.begin(SD_CONFIG)) {
-        Serial.println("[LOGGER] SD init failed — nothing will be saved to a card this session");
+        Serial.println("[LOGGER] SD init failed — no card will be written until one mounts. "
+                       "Reseat the card to retry.");
         _sd.initErrorPrint(&Serial);   // reports CMD0/CMD8/ACMD41 stage
         if (_fl_unsaved)
-            Serial.println("[LOGGER] Flash holds a flight that isn't on a card yet — insert one and "
-                           "reboot to copy it, or send U to dump it over USB.");
+            Serial.println("[LOGGER] Flash holds a flight that isn't on a card yet — insert one to "
+                           "copy it, or send U to dump it over USB.");
         _sd_ready = false;
         return false;
     }
@@ -470,9 +478,65 @@ bool logger_init() {
     return true;
 }
 
+bool logger_init() {
+    ram_reset();
+    flog_bring_up();
+
+    pinMode(PIN_SD_CS, OUTPUT);
+    digitalWrite(PIN_SD_CS, HIGH);
+
+    SPI1.setMISO(PIN_SD_MISO);
+    SPI1.setMOSI(PIN_SD_MOSI);
+    SPI1.setSCK(PIN_SD_SCK);
+
+    pinMode(PIN_SD_CD, INPUT);   // R701 is the pull-up — plain INPUT
+    _cd_raw_prev = _cd_present = cd_read_raw();
+    _cd_edge_ms  = millis();
+
+    // Tried even when card detect says empty, in case the switch is the
+    // fault: a card that mounts is used either way.
+    bool ok = sd_mount();
+    if (ok && !_cd_present)
+        Serial.println("[LOGGER] WARNING: card mounted but card detect reads EMPTY — "
+                       "removing/reinserting it won't be noticed. Check SD_CD (pin 7).");
+    return ok;
+}
+
+bool logger_card_poll() {
+    bool     raw = cd_read_raw();
+    uint32_t now = millis();
+    if (raw != _cd_raw_prev) { _cd_raw_prev = raw; _cd_edge_ms = now; }
+    if (now - _cd_edge_ms < SD_CD_DEBOUNCE_MS || raw == _cd_present) return _mount_pending;
+
+    // Debounced edge. Only edges act, never the level, so a faulty switch
+    // that always reads EMPTY can't unmount a card that is working.
+    _cd_present = raw;
+    if (!raw) {
+        _mount_pending = false;
+        if (_sd_ready) {
+            _sd.end();
+            _sd_ready = false;
+            Serial.println("[LOGGER] SD card removed — insert one before arming, or the flight "
+                           "stays in flash / goes over USB.");
+        }
+    } else if (!_sd_ready && !_finalized) {
+        _mount_pending = true;
+        Serial.println("[LOGGER] SD card inserted — mounting (disarm first if the switch is closed).");
+    }
+    return _mount_pending;
+}
+
+bool logger_card_mount() {
+    if (!_mount_pending) return _sd_ready;
+    return sd_mount();
+}
+
 void logger_resume() {
     ram_reset();
     _sd_ready = false;
+    pinMode(PIN_SD_CD, INPUT);   // logger_card_poll() still runs; it just never gets to mount in flight
+    _cd_raw_prev = _cd_present = cd_read_raw();
+    _cd_edge_ms  = millis();
     flog_bring_up();
     if (_fl_state == FL_OFF) return;
 

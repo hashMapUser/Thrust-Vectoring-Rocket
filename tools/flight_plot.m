@@ -1,15 +1,22 @@
-function figs = flight_plot(logFile)
+function [figs, traj] = flight_plot(logFile)
 %FLIGHT_PLOT  Plot a TVC flight computer log.
 %   FLIGHT_PLOT opens a file picker.
 %   FLIGHT_PLOT(FILE) plots FILE.
-%   FIGS = FLIGHT_PLOT(...) also returns the three figure handles.
+%   FIGS = FLIGHT_PLOT(...) also returns the four figure handles.
+%   [FIGS, TRAJ] = FLIGHT_PLOT(...) also returns the trajectory:
+%     TRAJ.t, .E, .N, .U       time [s] and position [m] per log record
+%     TRAJ.vE, .vN, .vU        velocity [m/s] per record
+%     TRAJ.at(t)               position [E N U] at any time(s) t, interpolated
+%                              between records - e.g. TRAJ.at(2.5), or
+%                              TRAJ.at(linspace(0, 10, 200)') for an n x 3
 %
 %   Figures:
 %     1. Flight path - estimated 3D trajectory, coloured by flight state,
 %        with liftoff, burnout, apogee and parachute events marked.
-%     2. Flight data - altitude, vertical velocity, acceleration, pressure
+%     2. Position vs time - east, north and altitude against time.
+%     3. Flight data - altitude, vertical velocity, acceleration, pressure
 %        and temperature against time from liftoff.
-%     3. Control - what each PID gain acted on: the tilt input to each
+%     4. Control - what each PID gain acted on: the tilt input to each
 %        axis, the P, I and D terms rebuilt from the logged tilt with the
 %        gains in include/pid.h, the logged PID output, and the servo
 %        commands.
@@ -18,20 +25,30 @@ function figs = flight_plot(logFile)
 %   (comma- or tab-separated, so a copy re-saved from Excel works too),
 %   and the recordings tools/flight_live.py makes from telemetry.
 %
-%   About the 3D path: the board has no GPS, so only altitude is measured.
-%   Horizontal position is estimated by assuming the rocket flies along
-%   its own axis during powered flight and coast (zero angle of attack):
-%   horizontal speed = vertical speed x tan(tilt), in the direction the
-%   nose leans. There's no horizontal information after apogee, so the
-%   descent is drawn straight down. "North" is magnetic north if the
-%   magnetometer set the heading at boot, otherwise the direction the
-%   board faced at power-up.
+%   About the 3D path: the board has no GPS, so position is dead reckoned.
+%   Horizontal position comes from the accelerometer: each sample is
+%   rotated into north/east/down with the logged attitude quaternion,
+%   gravity is removed, and the result is integrated twice (see ins_path).
+%   The sensor bias is measured while the rocket sits still on the rail,
+%   and the velocity left over at touchdown - where the rocket is known to
+%   be still - is taken out as linear drift. Altitude is the flight
+%   computer's own baro+accel estimate, which is better than the double
+%   integral; the integral's apogee is printed next to it as a check on
+%   how far the horizontal path can be trusted. The old tilt-based
+%   estimate (vertical speed x tan(tilt), ascent only) is drawn dashed for
+%   comparison. "North" is magnetic north if the magnetometer set the
+%   heading at boot, otherwise the direction the board faced at power-up.
+%
+%   The flash log holds the ~2 s before liftoff through touchdown. The
+%   rocket sits still on the rail from the arming switch to ignition, so
+%   its position over that time is the pad.
 
 if nargin < 1 || isempty(logFile)
     [name, folder] = uigetfile({'*.csv;*.CSV;*.txt', 'Flight logs (*.csv, *.txt)'}, ...
                                'Pick a flight log');
     if isequal(name, 0)
         figs = gobjects(0);
+        traj = struct([]);
         return
     end
     logFile = fullfile(folder, name);
@@ -45,10 +62,20 @@ d   = derive(T, cfg);
 label = [base ext];
 
 print_summary(d, cfg, label);
-figs = [plot_path(d, label), plot_data(d, label), plot_control(d, cfg, label)];
+figs = [plot_path(d, label), plot_position(d, label), plot_data(d, label), plot_control(d, cfg, label)];
+traj = make_traj(d);
 if nargout == 0
     clear figs
 end
+end
+
+function traj = make_traj(d)
+traj.t  = d.t;
+traj.E  = d.E;      traj.N  = d.N;      traj.U  = d.U;
+traj.vE = d.ins.vE; traj.vN = d.ins.vN; traj.vU = d.ins.vU;
+[tu, iu] = unique(d.t);                  % interp1 needs strictly increasing time
+P = [d.E(iu) d.N(iu) d.U(iu)];
+traj.at = @(tq) interp1(tu, P, tq(:), 'linear', NaN);
 end
 
 % =====================================================================
@@ -186,9 +213,9 @@ d.tilt = acosd(max(-1, min(1, nU)));
 fx = T.az;  fy = -T.ay;  fz = T.ax;
 d.a_up = -(2 * (q1 .* q3 - q0 .* q2) .* fx + 2 * (q2 .* q3 + q0 .* q1) .* fy + nU .* fz);
 
-% Horizontal velocity during powered flight and coast, from the nose
-% direction (zero angle of attack). Tilts past 75 deg are skipped - tan()
-% blows up there and the assumption doesn't hold anyway.
+% Tilt-based horizontal estimate (kept for comparison): during powered
+% flight and coast, assume the rocket flies along its own axis (zero angle
+% of attack). Tilts past 75 deg are skipped - tan() blows up there.
 asc = (d.state == 2 | d.state == 3) & nU > cosd(75);
 vup = max(d.vel, 0);
 vup(isnan(vup)) = 0;
@@ -196,9 +223,24 @@ vN = zeros(n, 1);
 vE = zeros(n, 1);
 vN(asc) = vup(asc) .* nN(asc) ./ nU(asc);
 vE(asc) = vup(asc) .* nE(asc) ./ nU(asc);
-d.N = cumsum(vN .* dt);
-d.E = cumsum(vE .* dt);
-d.U = d.alt;
+d.Ntilt = cumsum(vN .* dt);
+d.Etilt = cumsum(vE .* dt);
+
+% Inertial path: every accelerometer sample rotated into north/east/down
+% with the logged attitude, gravity removed, integrated twice. Rows of
+% R(q), the filter frame -> NED rotation (same R as a_up above).
+d.gyro = sqrt(T.gx.^2 + T.gy.^2 + T.gz.^2);
+fN = (1 - 2 * (q2.^2 + q3.^2)) .* fx + 2 * (q1 .* q2 - q0 .* q3) .* fy + 2 * (q1 .* q3 + q0 .* q2) .* fz;
+fE = 2 * (q1 .* q2 + q0 .* q3) .* fx + (1 - 2 * (q1.^2 + q3.^2)) .* fy + 2 * (q2 .* q3 - q0 .* q1) .* fz;
+fD = -d.a_up;
+d.ins = ins_path(d, [fN fE fD]);
+d.N = d.ins.N;
+d.E = d.ins.E;
+if d.has_launch
+    d.U = d.alt;                         % baro+accel estimate: better than double-integrated accel
+else
+    d.U = d.ins.Uins;                    % bench: hand moves are far below baro resolution
+end
 
 % Control. The CSV's "pitch" column is tip_a (the pitch PID's input) and
 % "roll" is tip_b (the yaw PID's input) - see main_control_loop.cpp.
@@ -214,6 +256,153 @@ d.pitch = pid_replay(d.tip_a, d.tvc, dt, cfg.kp, cfg.ki, cfg.kd, cfg.dalpha, cfg
 d.yaw   = pid_replay(d.tip_b, d.tvc, dt, cfg.kp, cfg.ki, cfg.kd, cfg.dalpha, cfg.lim_y, min(cfg.ilim, cfg.lim_y));
 
 d.events = find_events(d);
+end
+
+function p = ins_path(d, f)
+% Strapdown dead reckoning. f is the specific force in NED [g], n x 3.
+%   a(t) = g0 * (f(t) - bias + [0 0 1])      earth-frame acceleration
+%   v(t) = integral of a from rest on the rail
+%   r(t) = integral of v
+% There's no closed-form equation for r(t) - the log is samples, so both
+% integrals are cumulative trapezoid sums. Errors grow fast (a constant
+% 0.01 g error is ~50 m after 30 s), so two facts pin it down:
+%   - Before liftoff the rocket is still: the mean reading over the last
+%     second on the rail is gravity plus the sensor bias, which is removed.
+%   - After touchdown it is still again (the FSM holds 5 s of stillness
+%     before LANDED, and the log stops at LANDED): whatever velocity is
+%     left there is error. A constant acceleration error grows velocity
+%     linearly, so a linear ramp is taken off to end at zero.
+n  = d.n;
+g0 = 9.80665;
+z  = zeros(n, 1);
+p = struct('E', z, 'N', z, 'Uins', z, 'vE', z, 'vN', z, 'vU', z, ...
+           'i0', NaN, 'iTD', NaN, 'bias', [0 0 0], 'drift', [NaN NaN NaN], 'note', '');
+f = fillmissing(f, 'previous');
+f(isnan(f)) = 0;
+if ~d.has_launch
+    p = ins_bench(d, f, p);
+    return
+end
+
+iL = find(d.state == 2, 1);
+
+% Start: the last still sample on the pad before liftoff.
+still = abs(d.amag - 1) < 0.05 & d.gyro < 5;
+pre = find(still(1:iL) & d.state(1:iL) <= 1);
+if isempty(pre)
+    i0 = 1;
+    p.note = 'no still samples before liftoff - sensor bias not removed';
+else
+    i0 = pre(end);
+    win = pre(d.t(pre) >= d.t(i0) - 1.0);
+    if numel(win) >= 10
+        p.bias = mean(f(win, :), 1) - [0 0 -1];
+    else
+        p.note = 'under 10 still samples before liftoff - sensor bias not removed';
+    end
+end
+a = (f - p.bias + [0 0 1]) * g0;
+
+% End: touchdown = start of the still run the log ends on.
+landStill = abs(d.amag - 1) < 0.35 & d.gyro < 10;     % the FSM's landed thresholds
+iTD = NaN;
+if any(d.state(end) == [5 6 7]) && landStill(end)
+    k = n;
+    while k > iL && landStill(k - 1)
+        k = k - 1;
+    end
+    if d.t(n) - d.t(k) >= 1
+        iTD = k;
+    end
+end
+if isnan(iTD)
+    iEnd = n;
+    p.note = strtrim([p.note ' no still touchdown at the end of the log - drift not corrected']);
+else
+    iEnd = iTD;
+end
+
+idx = (i0:iEnd)';
+h   = d.dt(idx(2:end));                  % dt(k) = t(k) - t(k-1)
+trap = @(y) [zeros(1, size(y, 2)); cumsum(0.5 * (y(2:end, :) + y(1:end - 1, :)) .* h, 1)];
+v = trap(a(idx, :));
+if ~isnan(iTD)
+    p.drift = v(end, :);
+    ramp = (d.t(idx) - d.t(i0)) / (d.t(iEnd) - d.t(i0));
+    v = v - ramp .* v(end, :);
+end
+r = trap(v);
+
+% Rest on the pad before i0, hold the touchdown point after iEnd.
+R = zeros(n, 3);  V = zeros(n, 3);
+R(idx, :) = r;    V(idx, :) = v;
+R(iEnd + 1:end, :) = repmat(r(end, :), n - iEnd, 1);
+
+p.N = R(:, 1);  p.E = R(:, 2);  p.Uins = -R(:, 3);
+p.vN = V(:, 1); p.vE = V(:, 2); p.vU = -V(:, 3);
+p.i0 = i0;
+p.iTD = iTD;
+end
+
+function p = ins_bench(d, f, p)
+% Dead reckoning for a log with no liftoff - the board moved by hand on the
+% bench. The board keeps coming to rest, so every rest period is used
+% (zero-velocity updates): velocity is held at zero while still, and each
+% move between two rests is integrated on its own, with the sensor bias
+% measured in the rest just before it and the leftover velocity at the
+% next rest taken off as linear drift. Position carries over from move to
+% move. Not used for flights: under a parachute the board can read still
+% while drifting with the wind.
+n  = d.n;
+g0 = 9.80665;
+minRest = 0.5;                               % [s] stillness that counts as a rest (long
+                                             % enough that a move's mid-point coast isn't one)
+rest = abs(d.amag - 1) < 0.03 & d.gyro < 3;
+edges = diff([false; rest; false]);
+rs = find(edges == 1);
+re = find(edges == -1) - 1;
+keep = d.t(re) - d.t(rs) >= minRest;
+rs = rs(keep);  re = re(keep);
+
+R = zeros(n, 3);  V = zeros(n, 3);
+if isempty(rs)
+    p.note = 'bench log with no rest periods - position not computed';
+    return
+end
+pos  = [0 0 0];
+segs = 0;
+for k = 1:numel(rs)
+    R(rs(k):re(k), :) = repmat(pos, re(k) - rs(k) + 1, 1);   % still: hold position
+    last = k == numel(rs);
+    if last && re(k) == n
+        break
+    end
+    i0 = re(k);                                              % last still sample
+    if last, i1 = n; else, i1 = rs(k + 1); end               % first still sample of the next rest
+    win  = max(rs(k), re(k) - 125):re(k);                    % up to the last 1 s of the rest
+    bias = mean(f(win, :), 1) - [0 0 -1];
+    a    = (f(i0:i1, :) - bias + [0 0 1]) * g0;
+    idx  = (i0:i1)';
+    h    = d.dt(idx(2:end));
+    trap = @(y) [zeros(1, size(y, 2)); cumsum(0.5 * (y(2:end, :) + y(1:end - 1, :)) .* h, 1)];
+    v = trap(a);
+    if ~last                                                 % at rest again: leftover velocity is drift
+        ramp = (d.t(idx) - d.t(i0)) / (d.t(i1) - d.t(i0));
+        v = v - ramp .* v(end, :);
+    end
+    r = pos + trap(v);
+    R(idx, :) = r;  V(idx, :) = v;
+    pos  = r(end, :);
+    segs = segs + 1;
+end
+if re(end) < n
+    p.note = 'log ends while moving - the last move is not drift-corrected';
+end
+p.N = R(:, 1);  p.E = R(:, 2);  p.Uins = -R(:, 3);
+p.vN = V(:, 1); p.vE = V(:, 2); p.vU = -V(:, 3);
+p.i0 = rs(1);
+p.bench = true;
+p.moves = segs;
 end
 
 function r = pid_replay(meas, active, dt, kp, ki, kd, dalpha, lim, ilim)
@@ -297,6 +486,35 @@ if any(asc)
     [~, ia] = max(d.alt);
     fprintf('  Est. drift at apogee %7.1f m     (no GPS - see help flight_plot)\n', hypot(d.E(ia), d.N(ia)));
 end
+p = d.ins;
+if d.has_launch
+    fprintf('  Inertial path:\n');
+    fprintf('    accel bias removed  N %+.3f  E %+.3f  D %+.3f g\n', p.bias);
+    if ~isnan(p.iTD)
+        fprintf('    touchdown           T%+.2f s, %.1f m from the pad (%.0f deg from north)\n', ...
+                d.t(p.iTD), hypot(d.E(end), d.N(end)), mod(atan2d(d.E(end), d.N(end)), 360));
+        fprintf('    velocity error at touchdown, removed as drift: N %+.1f  E %+.1f  U %+.1f m/s\n', ...
+                p.drift(1), p.drift(2), -p.drift(3));
+    end
+    fprintf('    apogee from the integral %.1f m vs estimator %.1f m', max(p.Uins), max(d.alt));
+    fprintf('  (far apart -> trust the horizontal path less)\n');
+    if ~isempty(p.note)
+        fprintf('    NOTE: %s\n', p.note);
+    end
+    if d.resets > 0
+        fprintf('    NOTE: the attitude filter restarts upright after a watchdog reset - the path after it is rough.\n');
+    end
+else
+    fprintf('  Bench mode (no liftoff): path integrated move by move, zeroed at each rest.\n');
+    if isfield(p, 'moves')
+        fprintf('    %d move(s); ends %.2f m from the start (E %+.2f  N %+.2f  U %+.2f m)\n', ...
+                p.moves, norm([d.E(end) d.N(end) d.U(end)]), d.E(end), d.N(end), d.U(end));
+        fprintf('    furthest from the start: %.2f m\n', max(sqrt(d.E.^2 + d.N.^2 + d.U.^2)));
+    end
+    if ~isempty(p.note)
+        fprintf('    NOTE: %s\n', p.note);
+    end
+end
 m = d.state == 6;
 if nnz(m) > 10
     fprintf('  Descent rate, main  %8.1f m/s\n', -median(d.vel(m), 'omitnan'));
@@ -337,6 +555,10 @@ ax = axes(fig);
 hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
 
 plot3(ax, d.E, d.N, zeros(d.n, 1), ':', 'Color', [0.7 0.7 0.7], 'DisplayName', 'Ground track');
+if d.has_launch
+    plot3(ax, d.Etilt, d.Ntilt, d.U, '--', 'Color', [0.6 0.6 0.6], 'LineWidth', 1, ...
+          'DisplayName', 'Tilt-based estimate (ascent only)');
+end
 for s = unique(d.state)'
     m = d.state == s;
     m = m | [false; m(1:end - 1)];       % include the next point so runs join up
@@ -359,16 +581,66 @@ end
 
 % Same horizontal scale on both axes, never narrower than 15% of apogee,
 % so a small drift isn't stretched into a dramatic curve.
-hs = max([abs(d.E); abs(d.N); 0.15 * max(d.U); 5]);
-xlim(ax, [-hs hs]);
-ylim(ax, [-hs hs]);
-zlim(ax, [min(0, min(d.U)), max(1.05 * max(d.U), 1)]);
-xlabel(ax, 'East [m]');  ylabel(ax, 'North [m]');  zlabel(ax, 'Altitude AGL [m]');
+if d.has_launch
+    hs = max([abs(d.E); abs(d.N); abs(d.Etilt); abs(d.Ntilt); 0.15 * max(d.U); 5]);
+    xlim(ax, [-hs hs]);
+    ylim(ax, [-hs hs]);
+    zlim(ax, [min(0, min(d.U)), max(1.05 * max(d.U), 1)]);
+    sub = {'Horizontal: integrated accelerometer (no GPS)', 'Altitude: baro+accel estimate'};
+else
+    % Bench: hand moves are centimetres - same scale on all three axes,
+    % sized to the data with a 5 cm floor.
+    hs = 1.1 * max([abs(d.E); abs(d.N); abs(d.U); 0.05]);
+    xlim(ax, [-hs hs]);  ylim(ax, [-hs hs]);  zlim(ax, [-hs hs]);
+    sub = {'Bench mode: accelerometer integrated move by move,', 'velocity zeroed at each rest'};
+end
+xlabel(ax, 'East [m]');  ylabel(ax, 'North [m]');  zlabel(ax, 'Up [m]');
 view(ax, 40, 22);
 legend(ax, 'Location', 'northeastoutside');
-title(ax, {['Estimated flight path - ' label], ...
-           'Altitude measured; horizontal estimated from tilt x vertical speed (no GPS)'}, ...
-      'Interpreter', 'none');
+title(ax, [{['Estimated path - ' label]}, sub], 'Interpreter', 'none');
+end
+
+function fig = plot_position(d, label)
+fig = figure('Name', ['Position vs time - ' label], 'NumberTitle', 'off', 'Color', 'w');
+tl = tiledlayout(fig, 4, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
+title(tl, ['Position vs time - ' label], 'Interpreter', 'none');
+axs = gobjects(4, 1);
+
+axs(1) = nexttile(tl);
+plot(axs(1), d.t, d.E, 'LineWidth', 1.3, 'DisplayName', 'Inertial');
+hold(axs(1), 'on');
+plot(axs(1), d.t, d.Etilt, '--', 'Color', [0.6 0.6 0.6], 'DisplayName', 'Tilt-based');
+ylabel(axs(1), 'East [m]');
+legend(axs(1), 'Location', 'northwest', 'FontSize', 8);
+
+axs(2) = nexttile(tl);
+plot(axs(2), d.t, d.N, 'LineWidth', 1.3);
+hold(axs(2), 'on');
+plot(axs(2), d.t, d.Ntilt, '--', 'Color', [0.6 0.6 0.6]);
+ylabel(axs(2), 'North [m]');
+
+axs(3) = nexttile(tl);
+plot(axs(3), d.t, d.U, 'LineWidth', 1.3, 'DisplayName', 'Estimator (baro+accel)');
+hold(axs(3), 'on');
+if d.has_launch
+    plot(axs(3), d.t, d.ins.Uins, '--', 'Color', [0.85 0.33 0.10], 'DisplayName', 'Accel integral (check)');
+else
+    set(findobj(axs(3), 'Type', 'line'), 'DisplayName', 'Accel integral (bench)');
+end
+ylabel(axs(3), 'Altitude [m]');
+legend(axs(3), 'Location', 'northwest', 'FontSize', 8);
+
+axs(4) = nexttile(tl);
+plot(axs(4), d.t, hypot(d.E, d.N), 'k', 'LineWidth', 1.3);
+ylabel(axs(4), 'From pad [m]');
+xlabel(axs(4), d.tlabel);
+
+for a = axs'
+    grid(a, 'on');
+end
+linkaxes(axs, 'x');
+xlim(axs(1), [d.t(1) d.t(end)]);
+add_event_lines(axs, d);
 end
 
 function fig = plot_data(d, label)

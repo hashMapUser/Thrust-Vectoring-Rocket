@@ -17,6 +17,10 @@
 // --------------------------------------------------------
 // STATE TRANSITION THRESHOLDS
 // --------------------------------------------------------
+// The #ifndef-wrapped ones are the only ones src/toss_fsm.cpp (bench test
+// T, a hand toss) scales down — a ~2 m toss can't reach flight altitudes
+// or speeds. Nothing else defines them, so the flight build always gets
+// the values below.
 
 // G2 — Launch detection, sized for this motor/airframe (F-15 @ 0.9 kg:
 // peak accel reading ~2.9 g, sustained ~1.6 g). Threshold sits between the
@@ -24,11 +28,15 @@
 // Only needs to hold for a short bump-rejection window — the altitude gain
 // check below is what actually confirms a real launch.
 #define LAUNCH_ACCEL_THRESHOLD_G   1.8f
+#ifndef LAUNCH_ACCEL_MS
 #define LAUNCH_ACCEL_MS            100    // accel must hold this long (bump rejection)
+#endif
 
 // G2b — Altitude confirmation: a real launch must also show altitude gain,
 // not just an accel spike (rules out a bump/knock while sitting on the pad).
+#ifndef LAUNCH_ALT_DELTA_M
 #define LAUNCH_ALT_DELTA_M         2.0f    // m AGL gain required, measured from the launch baseline (pad_rest_baseline_alt_m)
+#endif
 #define LAUNCH_CONFIRM_MS          1000    // total window (from accel latch start) to see that gain
 
 // POWERED → COAST: motor burnout
@@ -53,11 +61,15 @@
 // G3 — Flight-proof velocity latch. All simulated cases (weak motor to
 // heavy) peak between 16 and 24 m/s, so 25 was unreachable — set below
 // the weakest case with margin.
+#ifndef MIN_FLIGHT_VELOCITY_MS
 #define MIN_FLIGHT_VELOCITY_MS     10.0f  // m/s — unreachable on the ground
+#endif
 
 // G4 — Minimum coast time before apogee gates are allowed to fire, so a
 // noisy velocity/altitude reading right at burnout can't look like apogee.
+#ifndef COAST_APOGEE_MIN_MS
 #define COAST_APOGEE_MIN_MS        500
+#endif
 
 // G5 — Altitude lockout for main deploy. NOTE: the real gate lives in
 // pyro.h's PYRO_MAIN_MIN_ALT_M — this build is single-deploy, so that
@@ -68,12 +80,16 @@
 // just on velocity crossing zero, in case the integrated-velocity
 // estimate is noisy or the IMU has faulted (see fsm_update()'s IMU-fault
 // handling — TVC gets disabled in flight, but apogee detection must not).
+#ifndef APOGEE_BARO_DROP_M
 #define APOGEE_BARO_DROP_M              3.0f
+#endif
 
 // G7 — Timeout backstop, measured from LAUNCH (powered_entry_ms), not
 // from COAST entry — a short/weak flight can land before an
 // entry-relative timeout would ever fire.
+#ifndef APOGEE_TIMEOUT_FROM_LAUNCH_MS
 #define APOGEE_TIMEOUT_FROM_LAUNCH_MS   7000
+#endif
 
 // Landing detection — all must hold for LANDED_TIME_MS: accel ~1 g, gyro
 // quiet, AND vertical speed near zero. Under a main chute that barely
