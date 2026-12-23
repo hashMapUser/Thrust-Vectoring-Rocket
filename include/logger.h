@@ -8,9 +8,11 @@
 // CONFIG
 // --------------------------------------------------------
 
-// Every record goes into a RAM ring buffer. From liftoff confirmation
-// (with the LOG_FLASH_PRELAUNCH_RECORDS before it) the records are also
-// streamed to the GD25Q128 flash, which survives a reset or a power loss.
+// Every record goes into a RAM ring buffer. From the SW401 arming edge —
+// or from liftoff, if it flew with the switch open — (with the
+// LOG_FLASH_PRELAUNCH_RECORDS before it) the records are also streamed to
+// the GD25Q128 flash, which survives a reset or a power loss. So a launch
+// the firmware never detected is still in flash.
 // On landing, logger_finalize() copies the flight to the SD card
 // (FLIGHT_XXX.CSV) — from flash when it holds the flight, otherwise from
 // the RAM buffer. A flight left in flash but not yet on the SD card (power
@@ -25,20 +27,24 @@
 #define LOG_RAM_CAPACITY    4000
 
 // Flash flight-log region, clear of the bench test's scratch areas (Test 4
-// at 0x010000, Test 5 staging from 0x100000). 4 MB holds ~4 minutes at
-// 125 Hz. Page 0 is a header; records are packed two per 256-byte page.
+// at 0x010000, Test 5 staging from 0x100000) — everything from 2 MB to the
+// end of the 16 MB chip. 14 MB holds ~15 minutes at 125 Hz. Page 0 is a
+// header; records are packed two per 256-byte page.
 #define LOG_FLASH_BASE      0x200000u
-#define LOG_FLASH_SIZE      0x400000u
+#define LOG_FLASH_SIZE      0xE00000u
 
-// Records from before liftoff confirmation copied into the flash log too,
-// so it includes the pad and the launch trigger (at most 1 s before
-// confirmation): 2 s at 125 Hz. Small enough to drain into flash within
-// ~2 s, so a reset early in the boost loses none of it.
-#define LOG_FLASH_PRELAUNCH_RECORDS  250
+// Records from before the flash log starts copied into it too: 4 s at
+// 125 Hz. For a flight with the switch open the log starts at liftoff
+// confirmation — up to ~2 s after ignition by the climb backstop — so this
+// still reaches back past ignition.
+#define LOG_FLASH_PRELAUNCH_RECORDS  500
 
-// Blocks erased in the background once the switch arms the pad, so liftoff
-// doesn't start with erases (only when the previous flight is safe on SD).
-#define LOG_FLASH_PREERASE_BYTES     0x100000u
+// A long wait on the pad can fill the region before launch. Only then —
+// still armed and no launch trigger seen (logger_allow_wrap()) — does the
+// log start over, carrying the last 20 s from the RAM ring so the moments
+// before a launch right after are kept. Kept well under the ring size so
+// the flash can catch up before the ring overwrites them.
+#define LOG_FLASH_RESTART_RECORDS    2500
 
 // --------------------------------------------------------
 // LOG RECORD — packed fixed-width struct
@@ -113,9 +119,10 @@ bool logger_card_mount();
 
 /**
  * After a mid-flight watchdog reset, instead of logger_init(): bring the
- * flash back up and keep appending to the flight already in it. Skips the
- * SD card (its init can block for seconds); logger_finalize() then leaves
- * the flight in flash, and the next normal boot copies it to the card.
+ * flash back up and keep appending to the log already in it (a new one if
+ * the last is already on the card). Skips the SD card (its init can block
+ * for seconds); logger_finalize() then leaves the flight in flash, and the
+ * next normal boot copies it to the card.
  */
 void logger_resume();
 
@@ -134,11 +141,23 @@ void logger_set_keepalive(void (*keepalive)());
 void logger_write(const LogRecord *rec);
 
 /**
- * Append a state-transition checkpoint line directly to the SD .LOG file.
- * Call on every FSM state change. State changes are infrequent, so the
- * SD write here is fine, and it survives a power loss before finalize().
- * Also drives the flash log: ARMED starts the background pre-erase,
- * POWERED starts recording the flight.
+ * Whether the flash log may start over if it fills up. Call every tick
+ * before logger_write(): true only while armed on the pad with no launch
+ * trigger seen. Data from before this recording began (an earlier log not
+ * yet on the card) is never recycled either way.
+ */
+void logger_allow_wrap(bool allowed);
+
+/**
+ * Append a state-transition checkpoint line to the SD .LOG file.
+ * Call on every FSM state change. On the ground the line goes to the card
+ * at once; from POWERED to MAIN it is held in RAM and written with the
+ * next ground-state checkpoint or at logger_finalize(), since an SD write
+ * can stall the control loop for hundreds of ms. (The flash log records
+ * the state in every row, so a power loss in flight loses nothing.)
+ * Also drives the flash log: ARMED starts recording, IDLE (disarmed)
+ * pauses it, POWERED starts it if it isn't running (flew unarmed). A
+ * flash log not yet on the SD card is appended to, never erased.
  */
 void logger_checkpoint(FlightState state, float altitude_m);
 
@@ -152,12 +171,35 @@ void logger_checkpoint(FlightState state, float altitude_m);
 void logger_finalize();
 
 /**
+ * Copy the flash log to the next FLIGHT_XXX.CSV on the SD card now, if it
+ * holds one that isn't on the card yet — called when SW401 is opened.
+ * Pauses the recording first (the next arming then starts a new log).
+ * Blocks, feeding the watchdog, for as long as the copy takes (seconds;
+ * about a minute for a full 14 MB region), so only call it with the
+ * rocket on the ground. No card this session: the log stays in flash for
+ * the next boot. True if a file was written.
+ */
+bool logger_save_to_sd();
+
+/**
+ * Serial command C: read the digits after it (local time as Unix-style
+ * seconds, ended by a newline) and set the Teensy's RTC, which dates the
+ * SD files and the .LOG lines. Sent by tools/set_clock.py, and by
+ * flash_dump.py and flight_live.py when they connect. The RTC keeps time
+ * while the board is powered, and through power-off only with a coin cell
+ * on the Teensy's VBAT pad.
+ */
+void logger_clock_command();
+
+/**
  * Stream the flight as CSV directly over USB serial, between
  * "-----BEGIN FLIGHT CSV-----" / "-----END FLIGHT CSV-----" markers — the
  * flight in flash if there is one, otherwise the RAM ring buffer.
  * Use this to retrieve flight data when there's no SD card, or to inspect
- * it without pulling the card. Safe to call any time; not gated by
- * logger_finalize()'s idempotence, so it can be called repeatedly.
+ * it without pulling the card (tools/flash_dump.py saves it to a file).
+ * If the flash log is recording it's paused for the dump and picked up
+ * again after — the loop is blocked meanwhile, so not on the pad.
+ * Not gated by logger_finalize()'s idempotence; call it repeatedly.
  */
 void logger_usb_dump();
 

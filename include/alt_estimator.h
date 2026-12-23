@@ -88,7 +88,7 @@
  *   // -- on the pad: --
  *   alt_calibrate_reset(&est);                // when the vehicle comes to rest upright
  *   alt_calibrate_sample(&est, accel_z_g);    // every tick while it stays that way
- *   alt_calibrate_finish(&est);               // once enough samples (pad-rest latch)
+ *   alt_calibrate_finish(&est);               // at the end of the arming settle window
  */
 typedef struct {
     // ---- filter state ----
@@ -101,7 +101,7 @@ typedef struct {
     uint16_t baro_reject_count; // consecutive samples outside ALT_INNOV_GATE_M
 
     // ---- last raw reading (for debug / telemetry) ----
-    float baro_altitude_m;  // raw barometric altitude AGL [m]
+    float baro_altitude_m;  // raw barometric altitude AGL [m], last sample held; NaN before the first
 
     // ---- launch-site reference ----
     float ground_pressure;    // pressure at launch site [hPa]

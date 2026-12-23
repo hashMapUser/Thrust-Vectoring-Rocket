@@ -18,7 +18,10 @@ void alt_init(AltEstimator *est, float ground_hpa) {
     est->altitude_m         = 0.0f;
     est->velocity_ms        = 0.0f;
     est->accel_bias_ms2     = 0.0f;
-    est->baro_altitude_m    = 0.0f;
+    // NaN until the first baro sample — not 0. With a sea-level fallback
+    // reference the first real sample is the site's elevation, and a 0
+    // before it would look to the climb backstop like an instant climb.
+    est->baro_altitude_m    = NAN;
     est->baro_dt_s          = 0.0f;
     est->baro_reject_count  = 0;
 
@@ -166,7 +169,7 @@ bool alt_calibrate_finish(AltEstimator *est) {
     // Clears whatever error built up before calibration (e.g. the vehicle
     // lying flat before being stood up on the rail).
     est->velocity_ms = 0.0f;
-    est->altitude_m  = est->baro_altitude_m;
+    if (!isnan(est->baro_altitude_m)) est->altitude_m = est->baro_altitude_m;
 
     return true;
 }

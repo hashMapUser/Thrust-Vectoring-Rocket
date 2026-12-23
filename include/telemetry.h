@@ -31,8 +31,8 @@
 #define TLM_F_BARO_OK     0x02   // baro produced a sample within TLM_BARO_STALE_MS
 #define TLM_F_TVC_LIVE    0x04   // fsm.tvc_enabled — PID is driving the servos
 #define TLM_F_ARM_SWITCH  0x08   // SW401 closed (debounced)
-#define TLM_F_PAD_REST    0x10   // pad-rest latched, launch detection armed
-#define TLM_F_LAUNCH_DET  0x20   // launch accel latched, waiting on altitude confirm
+#define TLM_F_LAUNCH_ARMED 0x10  // SW401 closed for ARM_SETTLE_MS — launch detection armed
+#define TLM_F_LAUNCH_DET  0x20   // launch accel latched, waiting for it to hold LAUNCH_CONFIRM_MS
 #define TLM_F_GROUND_CAP  0x40   // capturing the launch ground reference
 #define TLM_F_MAIN_FIRED  0x80
 

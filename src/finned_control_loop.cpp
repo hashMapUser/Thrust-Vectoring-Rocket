@@ -230,6 +230,8 @@ void loop() {
             logger_finalize();
         } else if (c == 'U') {
             logger_usb_dump();
+        } else if (c == 'C') {
+            logger_clock_command();   // C<unix time>: sets the clock that dates the SD files
         }
     }
 

@@ -7,26 +7,45 @@
 //                     LOG_RAM_CAPACITY records (~32 s at 125 Hz), and is
 //                     the queue that feeds the flash.
 //
-//  GD25Q128 flash   : from liftoff confirmation — plus the
+//  GD25Q128 flash   : from the SW401 arming edge (or liftoff, if it flew
+//                     with the switch open) — plus the
 //                     LOG_FLASH_PRELAUNCH_RECORDS before it — every record
 //                     is streamed into the flight-log region. At most one
 //                     non-blocking flash operation per loop tick (program
 //                     one page, or start one block erase), so the control
 //                     loop never waits on the chip. Blocks are erased just
-//                     ahead of the write position, or in advance on the pad
-//                     once the switch arms. Flash survives a reset and a
-//                     power loss: after a watchdog reset the log carries on
-//                     where it stopped, and a flight that never reached the
-//                     SD card is copied there at the next boot.
+//                     ahead of the write position. Flash survives a reset
+//                     and a power loss: after a watchdog reset the log
+//                     carries on where it stopped, and a log that never
+//                     reached the SD card is copied there at the next boot.
+//
+//                     A log not yet on the card is never erased: disarming
+//                     pauses it, and the next arming, an unarmed liftoff or
+//                     a watchdog resume append to it. The one exception is
+//                     this recording's own quiet pad wait: if the region
+//                     fills while armed with no launch trigger seen, the
+//                     log starts over (LOG_FLASH_RESTART_RECORDS).
 //
 //  SD card          : Written at three points —
 //                       1. A checkpoint text line on every FSM state
-//                          change, appended immediately to FLIGHT_XXX.LOG
-//                          so it survives a power loss before finalize().
+//                          change, appended to FLIGHT_XXX.LOG — at once on
+//                          the ground; lines from liftoff to landing are
+//                          held in RAM and written at landing, so the card
+//                          is never touched in flight.
 //                       2. The flight copied to FLIGHT_XXX.CSV once, on
 //                          logger_finalize() (landing) — from flash when it
 //                          holds the flight, otherwise from the RAM buffer.
 //                       3. At boot, a flight left in flash but not on the card.
+//                       4. When SW401 is opened (logger_save_to_sd()) — the
+//                          flash log so far, to its own FLIGHT_XXX.CSV.
+//
+//  Dates           : files on the card are dated from the Teensy's RTC,
+//                     set over USB (logger_clock_command(), sent by the
+//                     tools in tools/). A log copied from flash is dated
+//                     when it started recording — kept in its header, so
+//                     even a copy made at a later boot gets the flight's
+//                     date. With the clock not set, files get SdFat's
+//                     default date and the .LOG lines no date.
 //
 //  Flash log layout (from LOG_FLASH_BASE)
 //  --------------------------------------
@@ -102,6 +121,7 @@ static_assert(FLASH_PAGE_SIZE / sizeof(LogRecord) >= 1, "a LogRecord must fit in
 static_assert(LOG_FLASH_BASE % FLASH_BLOCK_SIZE == 0 && LOG_FLASH_SIZE % FLASH_BLOCK_SIZE == 0,
               "the flash log region must be whole 64 KB blocks");
 static_assert(LOG_FLASH_PRELAUNCH_RECORDS < LOG_RAM_CAPACITY, "pre-launch records must fit in the RAM ring");
+static_assert(LOG_FLASH_RESTART_RECORDS + 500 < LOG_RAM_CAPACITY, "restart records must leave the flash room to catch up");
 
 typedef struct {
     uint32_t magic;              // FLOG_MAGIC once recording starts
@@ -109,6 +129,7 @@ typedef struct {
     uint16_t records_per_page;
     uint32_t complete;           // FLOG_COMPLETE once logger_finalize() closed it out
     uint32_t saved;              // FLOG_SAVED once it's on the SD card
+    uint32_t start_time;         // RTC (local time, Unix-style seconds) when it started; erased = unknown
 } FlashLogHeader;
 
 typedef enum {
@@ -121,12 +142,63 @@ typedef enum {
 static FlashLogState _fl_state       = FL_OFF;
 static uint32_t      _fl_write       = 0;      // next page to program
 static uint32_t      _fl_erased_to   = 0;      // everything from _fl_write up to here is erased
-static uint32_t      _fl_preerase_to = 0;      // pad pre-erase target
 static bool          _fl_header_due  = false;
 static uint16_t      _fl_backlog     = 0;      // records in the RAM ring not yet in flash
 static uint32_t      _fl_records     = 0;      // records written to flash this flight
 static uint32_t      _fl_dropped     = 0;      // records that left the ring before reaching flash
-static bool          _fl_unsaved     = false;  // flash holds a flight that isn't on the SD card
+static bool          _fl_unsaved     = false;  // flash holds a log that isn't on the SD card
+static bool          _fl_has_old     = false;  // the log holds data from before this recording began
+static bool          _fl_wrap_ok     = false;  // logger_allow_wrap(): may start over when full
+static uint16_t      _fl_unflashed   = 0;      // records stored since the flash last recorded (none of them in it)
+
+// ============================================================
+//  Wall clock (Teensy RTC)
+// ============================================================
+
+// With its backup supply lost the RTC restarts at 2019, so anything
+// before 2025 means "not set".
+#define CLOCK_VALID_AFTER 1735689600u   // 2025-01-01 00:00
+
+static bool clock_valid(uint32_t t) {
+    return t >= CLOCK_VALID_AFTER && t != 0xFFFFFFFFu;
+}
+
+typedef struct { uint16_t year; uint8_t month, day, hour, minute, second; } CivilTime;
+
+static CivilTime civil_time(uint32_t t) {
+    CivilTime c;
+    uint32_t days = t / 86400, secs = t % 86400;
+    c.hour = secs / 3600; c.minute = (secs / 60) % 60; c.second = secs % 60;
+    // Days since 1970-01-01 to y/m/d (H. Hinnant's civil_from_days).
+    int32_t  z   = (int32_t)days + 719468;
+    int32_t  era = z / 146097;
+    uint32_t doe = (uint32_t)(z - era * 146097);
+    uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint32_t mp  = (5 * doy + 2) / 153;
+    c.day   = doy - (153 * mp + 2) / 5 + 1;
+    c.month = mp < 10 ? mp + 3 : mp - 9;
+    c.year  = yoe + era * 400 + (c.month <= 2);
+    return c;
+}
+
+static void print_time(Print &out, uint32_t t) {
+    CivilTime c = civil_time(t);
+    char s[40];
+    snprintf(s, sizeof(s), "%04u-%02u-%02u %02u:%02u:%02u",
+             c.year, c.month, c.day, c.hour, c.minute, c.second);
+    out.print(s);
+}
+
+// SdFat's date callback: stamps every file created or written.
+static void sd_datetime(uint16_t *date, uint16_t *time, uint8_t *ms10) {
+    uint32_t t = rtc_get();
+    *ms10 = 0;
+    if (!clock_valid(t)) { *date = FS_DATE(2000, 1, 1); *time = 0; return; }
+    CivilTime c = civil_time(t);
+    *date = FS_DATE(c.year, c.month, c.day);
+    *time = FS_TIME(c.hour, c.minute, c.second);
+}
 
 // ============================================================
 //  Pick the next free FLIGHT_XXX.CSV / .LOG slot
@@ -202,13 +274,17 @@ static void flog_mark(size_t offset, uint32_t value) {
     flog_wait(500);
 }
 
-// Find the chip and see what the log region holds.
+// Find the chip and see what the log region holds. For a log not yet on
+// the card, find where it ends (the first page with no records) so it can
+// be appended to later without scanning in the flight loop. Feeds the
+// watchdog — the scan can take ~0.5 s on a full region.
 static void flog_bring_up() {
-    _fl_state       = FL_OFF;
-    _fl_unsaved     = false;
-    _fl_erased_to   = LOG_FLASH_BASE;   // nothing known to be erased yet
-    _fl_preerase_to = LOG_FLASH_BASE;
-    _fl_backlog     = 0;
+    _fl_state     = FL_OFF;
+    _fl_unsaved   = false;
+    _fl_write     = FLOG_DATA_START;
+    _fl_erased_to = LOG_FLASH_BASE;   // nothing known to be erased yet
+    _fl_backlog   = 0;
+    _fl_records   = 0;
     if (!flash_init()) {
         Serial.println("[LOGGER] Flash not responding — the flight log is RAM only.");
         return;
@@ -217,23 +293,30 @@ static void flog_bring_up() {
     flog_read_header(&h);
     _fl_unsaved = flog_header_valid(h) && h.saved != FLOG_SAVED;
     _fl_state   = FL_IDLE;
+    if (!_fl_unsaved) return;
+
+    uint32_t addr = FLOG_DATA_START;
+    for (; addr < FLOG_END; addr += FLASH_PAGE_SIZE) {
+        uint32_t ts;
+        flash_read(addr, (uint8_t *)&ts, sizeof(ts));
+        if (ts == FLOG_EMPTY_TS) break;
+        if (_keepalive && ((addr >> 8) & 0xFF) == 0) _keepalive();
+    }
+    _fl_write   = addr;
+    // The rest of this block is still erased; anything past it is unknown.
+    _fl_erased_to = LOG_FLASH_BASE + ((addr - LOG_FLASH_BASE) / FLASH_BLOCK_SIZE + 1) * FLASH_BLOCK_SIZE;
+    if (_fl_erased_to > FLOG_END) _fl_erased_to = FLOG_END;
+    _fl_records = (addr - FLOG_DATA_START) / FLASH_PAGE_SIZE * FLOG_RECS_PER_PAGE;
 }
+
+static void flog_begin_fresh(uint16_t seed);
 
 // One non-blocking flash step: erase ahead, write the header, or program
 // one page of records from the RAM backlog. Does nothing while the chip is
 // still busy with the previous step. flush: write a part-filled last page.
 static void flog_service(bool flush) {
-    bool preerasing = (_fl_state == FL_IDLE && _fl_erased_to < _fl_preerase_to);
-    if (_fl_state != FL_RECORDING && !preerasing) return;
+    if (_fl_state != FL_RECORDING) return;
     if (flash_busy()) return;
-
-    if (preerasing) {
-        flash_erase_block_start(_fl_erased_to);
-        _fl_erased_to += FLASH_BLOCK_SIZE;
-        if (_fl_erased_to >= _fl_preerase_to)
-            Serial.println("[LOGGER] Flash log pre-erased — ready for liftoff.");
-        return;
-    }
 
     // Recording: keep a whole erased block ahead of the write position.
     if (_fl_erased_to < FLOG_END && _fl_erased_to < _fl_write + FLASH_BLOCK_SIZE) {
@@ -247,6 +330,7 @@ static void flog_service(bool flush) {
         h.magic            = FLOG_MAGIC;
         h.record_size      = sizeof(LogRecord);
         h.records_per_page = FLOG_RECS_PER_PAGE;
+        if (clock_valid(rtc_get())) h.start_time = rtc_get();
         flash_page_program_start(LOG_FLASH_BASE, (const uint8_t *)&h, sizeof(h));
         _fl_header_due = false;
         return;
@@ -256,8 +340,14 @@ static void flog_service(bool flush) {
     // Leave an erased page after this one — it marks the end of the log.
     if (_fl_write + 2 * FLASH_PAGE_SIZE > _fl_erased_to) {
         if (_fl_erased_to >= FLOG_END) {
-            _fl_state = FL_CLOSED;
-            Serial.println("[LOGGER] Flash log region full — later records are in RAM only.");
+            if (_fl_wrap_ok && !_fl_has_old) {
+                Serial.println("[LOGGER] Flash log full during a quiet pad wait — starting it over "
+                               "with the last 20 s.");
+                flog_begin_fresh(LOG_FLASH_RESTART_RECORDS);
+            } else {
+                _fl_state = FL_CLOSED;
+                Serial.println("[LOGGER] Flash log region full — later records are in RAM only.");
+            }
         }
         return;
     }
@@ -274,53 +364,86 @@ static void flog_service(bool flush) {
     _fl_records += n;
 }
 
-// ARMED: erase the start of the region in the background, so liftoff
-// begins with plain page writes. Only when the old flight is safe on SD.
-static void flog_preerase() {
-    if (_fl_state != FL_IDLE) return;
-    if (_fl_unsaved) {
-        Serial.println("[LOGGER] Flash holds a flight that isn't on the SD card yet — it will be "
-                       "overwritten at liftoff. Send U now to dump it over USB.");
-        return;
-    }
-    _fl_preerase_to = LOG_FLASH_BASE + LOG_FLASH_PREERASE_BYTES;
+// Start a new log at the start of the region: block 0 (the old header
+// with it) is erased first, then the header goes down and the records
+// follow. `seed` records from the RAM ring go in first — at least the
+// backlog still waiting.
+static void flog_begin_fresh(uint16_t seed) {
+    uint16_t backlog = _count < seed ? _count : seed;
+    if (backlog < _fl_backlog) backlog = _fl_backlog;
+    _fl_write      = FLOG_DATA_START;
+    _fl_erased_to  = LOG_FLASH_BASE;
+    _fl_header_due = true;
+    _fl_backlog    = backlog;
+    _fl_records    = 0;
+    _fl_dropped    = 0;
+    _fl_has_old    = false;
+    _fl_unsaved    = true;               // this log, until it's on the card
+    _fl_state      = FL_RECORDING;
 }
 
-// POWERED: start recording, beginning with the records from just before
-// liftoff that are still in the RAM ring.
-static void flog_start() {
+// Start recording. A log already in flash but not on the SD card is
+// appended to, never erased; otherwise a new log starts. The end of an
+// existing log is already known (flog_bring_up() or the last recording),
+// so this never blocks.
+static void flog_open(uint16_t seed) {
     if (_fl_state != FL_IDLE) return;
-    if (_fl_unsaved)
-        Serial.println("[LOGGER] WARNING: overwriting a flight in flash that never reached the SD card.");
-    _fl_unsaved     = true;              // this flight, until it's on the card
-    _fl_preerase_to = _fl_erased_to;     // stop any pre-erase still running
-    _fl_write       = FLOG_DATA_START;
-    _fl_header_due  = true;
-    _fl_backlog     = _count < LOG_FLASH_PRELAUNCH_RECORDS ? _count : LOG_FLASH_PRELAUNCH_RECORDS;
-    _fl_records     = 0;
-    _fl_dropped     = 0;
-    _fl_state       = FL_RECORDING;
+    if (_fl_unsaved) {
+        // Only records the log doesn't already have — after a pause the
+        // newest ones in the ring may already be in flash.
+        if (seed > _fl_unflashed) seed = _fl_unflashed;
+        _fl_header_due = false;
+        _fl_backlog    = _count < seed ? _count : seed;
+        _fl_dropped    = 0;
+        _fl_has_old    = true;
+        _fl_state      = FL_RECORDING;
+        Serial.print("[LOGGER] Flash log recording — appending to the log already in flash "
+                     "(not on an SD card yet), after ");
+        Serial.print(_fl_records);
+        Serial.println(" records.");
+        return;
+    }
+    flog_begin_fresh(seed);
     Serial.print("[LOGGER] Flash log recording, starting ");
     Serial.print(_fl_backlog);
-    Serial.println(" records before liftoff.");
+    Serial.println(" records back.");
+}
+
+// Write out the backlog. Blocks, feeding the watchdog. False if the flash
+// stopped responding (the log is then given up — RAM only).
+static bool flog_flush() {
+    uint32_t t0 = millis();
+    while (_fl_state == FL_RECORDING && (_fl_backlog > 0 || _fl_header_due)) {
+        flog_service(true);
+        if (_keepalive) _keepalive();
+        if (millis() - t0 > 5000) {
+            Serial.println("[LOGGER] Flash stopped responding — the flight log is RAM only.");
+            _fl_state = FL_OFF;
+            return false;
+        }
+    }
+    return flog_wait(500);
+}
+
+// Disarmed on the pad: write out what's waiting and stop. The log stays
+// in flash; the next recording appends to it.
+static void flog_pause() {
+    if (_fl_state != FL_RECORDING) return;
+    if (!flog_flush()) return;
+    if (_fl_state == FL_RECORDING) _fl_state = FL_IDLE;
+    Serial.print("[LOGGER] Flash log paused: ");
+    Serial.print(_fl_records);
+    Serial.println(" records kept in flash.");
 }
 
 // Landing: write out the backlog and mark the flight complete. Blocks,
 // feeding the watchdog. Returns true if flash holds this flight.
 static bool flog_close() {
     if (_fl_state == FL_CLOSED) return _fl_records > 0;   // region filled up in flight
+    if (_fl_state == FL_IDLE)   return _fl_unsaved && _fl_records > 0;   // paused, e.g. disarmed
     if (_fl_state != FL_RECORDING) return false;
 
-    uint32_t t0 = millis();
-    while (_fl_state == FL_RECORDING && (_fl_backlog > 0 || _fl_header_due)) {
-        flog_service(true);
-        if (_keepalive) _keepalive();
-        if (millis() - t0 > 5000) {
-            Serial.println("[LOGGER] Flash stopped responding — closing out from the RAM buffer.");
-            _fl_state = FL_OFF;
-            return false;
-        }
-    }
+    if (!flog_flush()) return false;
     if (_fl_state == FL_RECORDING) {
         flog_mark(offsetof(FlashLogHeader, complete), FLOG_COMPLETE);
         _fl_state = FL_CLOSED;
@@ -360,7 +483,7 @@ static bool flog_close() {
 // the first page with no records is taken as the end.
 static uint32_t flog_write_csv(Print &out) {
     static uint8_t page[FLASH_PAGE_SIZE];
-    const bool     end_known = (_fl_state == FL_CLOSED && _fl_write > FLOG_DATA_START);
+    const bool     end_known = (_fl_state != FL_OFF && _fl_write > FLOG_DATA_START);
     const uint32_t end       = end_known ? _fl_write : FLOG_END;
     uint32_t n = 0;
     for (uint32_t addr = FLOG_DATA_START; addr < end; addr += FLASH_PAGE_SIZE) {
@@ -383,12 +506,22 @@ static uint32_t flog_write_csv(Print &out) {
 // Copy the flash log to `name` on the SD card and mark it saved.
 static bool flog_copy_to_sd(const char *name) {
     if (!flog_wait(3000)) return false;
+    FlashLogHeader h;
+    flog_read_header(&h);
     FsFile f = _sd.open(name, O_WRONLY | O_CREAT | O_TRUNC);
     if (!f) return false;
     f.print(CSV_HEADER);
     uint32_t n = flog_write_csv(f);
     f.sync();
     bool ok = !f.getWriteError();
+    // Date the file when the log started. If the clock isn't set now
+    // (e.g. a copy at a later boot with no RTC backup), its modified date
+    // too — otherwise that one is now.
+    if (ok && clock_valid(h.start_time)) {
+        CivilTime c = civil_time(h.start_time);
+        uint8_t flags = T_CREATE | (clock_valid(rtc_get()) ? 0 : (T_WRITE | T_ACCESS));
+        f.timestamp(flags, c.year, c.month, c.day, c.hour, c.minute, c.second);
+    }
     f.close();
     if (!ok) return false;
     flog_mark(offsetof(FlashLogHeader, saved), FLOG_SAVED);
@@ -396,7 +529,13 @@ static bool flog_copy_to_sd(const char *name) {
     Serial.print("[LOGGER] Wrote ");
     Serial.print(n);
     Serial.print(" records from flash to ");
-    Serial.println(name);
+    Serial.print(name);
+    if (clock_valid(h.start_time)) {
+        Serial.print(" (recorded ");
+        print_time(Serial, h.start_time);
+        Serial.print(")");
+    }
+    Serial.println();
     return true;
 }
 
@@ -480,6 +619,15 @@ static bool sd_mount() {
 
 bool logger_init() {
     ram_reset();
+    FsDateTime::setCallback(sd_datetime);
+    if (clock_valid(rtc_get())) {
+        Serial.print("[CLOCK] ");
+        print_time(Serial, rtc_get());
+        Serial.println(" — SD files will be dated.");
+    } else {
+        Serial.println("[CLOCK] Not set — SD files won't be dated. Set it over USB: "
+                       "python tools/set_clock.py --port COMx");
+    }
     flog_bring_up();
 
     pinMode(PIN_SD_CS, OUTPUT);
@@ -539,35 +687,15 @@ void logger_resume() {
     _cd_edge_ms  = millis();
     flog_bring_up();
     if (_fl_state == FL_OFF) return;
+    bool appending = _fl_unsaved;
+    flog_open(0);
+    if (appending)
+        Serial.println("[LOGGER] Flash log continuing after the reset. SD card skipped — "
+                       "it's copied at the next boot.");
+}
 
-    FlashLogHeader h;
-    flog_read_header(&h);
-    if (!flog_header_valid(h) || h.complete == FLOG_COMPLETE) {
-        // No flight in progress in flash (the reset came before its header
-        // went down) — start one now; we're in the air.
-        flog_start();
-        return;
-    }
-
-    // Carry on after the last page written: the first page with no records.
-    uint32_t addr = FLOG_DATA_START;
-    for (; addr < FLOG_END; addr += FLASH_PAGE_SIZE) {
-        uint32_t ts;
-        flash_read(addr, (uint8_t *)&ts, sizeof(ts));
-        if (ts == FLOG_EMPTY_TS) break;
-    }
-    _fl_write      = addr;
-    // The rest of this block is still erased; anything past it is unknown.
-    _fl_erased_to  = LOG_FLASH_BASE + ((addr - LOG_FLASH_BASE) / FLASH_BLOCK_SIZE + 1) * FLASH_BLOCK_SIZE;
-    if (_fl_erased_to > FLOG_END) _fl_erased_to = FLOG_END;
-    _fl_header_due = false;
-    _fl_records    = (addr - FLOG_DATA_START) / FLASH_PAGE_SIZE * FLOG_RECS_PER_PAGE;
-    _fl_dropped    = 0;
-    _fl_unsaved    = true;
-    _fl_state      = FL_RECORDING;
-    Serial.print("[LOGGER] Flash log continuing after the reset (");
-    Serial.print(_fl_records);
-    Serial.println(" records before it). SD card skipped — it's copied at the next boot.");
+void logger_allow_wrap(bool allowed) {
+    _fl_wrap_ok = allowed;
 }
 
 void logger_write(const LogRecord *rec) {
@@ -584,8 +712,50 @@ void logger_write(const LogRecord *rec) {
     if (_fl_state == FL_RECORDING) {
         if (_fl_backlog < LOG_RAM_CAPACITY - 1) _fl_backlog++;
         else _fl_dropped++;   // flash fell a whole ring behind: the oldest unwritten record is gone
+        _fl_unflashed = 0;
+    } else if (_fl_unflashed < 0xFFFF) {
+        _fl_unflashed++;
     }
     flog_service(false);
+}
+
+// Checkpoint lines from liftoff to landing wait here: an SD write can
+// stall for hundreds of ms, and in flight that would hold up the control
+// loop (and past 500 ms trip the watchdog). They go to the card with the
+// next checkpoint outside flight, or at logger_finalize(). A flight passes
+// through four in-flight states (POWERED, COAST, APOGEE, MAIN), so this
+// never fills.
+typedef struct {
+    uint32_t    t_ms;
+    uint32_t    rtc;
+    FlightState state;
+    float       altitude_m;
+} Checkpoint;
+
+#define CHECKPOINT_QUEUE 8
+static Checkpoint _cp_queue[CHECKPOINT_QUEUE];
+static uint8_t    _cp_count = 0;
+
+static void checkpoint_print(Print &out, const Checkpoint &c) {
+    out.print("T=");     out.print(c.t_ms);
+    if (clock_valid(c.rtc)) { out.print("  "); print_time(out, c.rtc); }
+    out.print("  ");     out.print(STATE_NAMES[(int)c.state]);
+    out.print("  ALT="); out.print(c.altitude_m, 1);
+    out.println(" m");
+}
+
+// Append the queued lines (and `now`, if given) to the .LOG file.
+static void checkpoint_write_sd(const Checkpoint *now) {
+    if (!_sd_ready || (_cp_count == 0 && !now)) return;
+    FsFile f = _sd.open(_log_name, O_WRONLY | O_CREAT | O_APPEND);
+    if (!f) {
+        Serial.println("[LOGGER] Checkpoint write failed — could not open log file");
+        return;
+    }
+    for (uint8_t i = 0; i < _cp_count; i++) checkpoint_print(f, _cp_queue[i]);
+    _cp_count = 0;
+    if (now) checkpoint_print(f, *now);
+    f.close();
 }
 
 void logger_checkpoint(FlightState state, float altitude_m) {
@@ -596,26 +766,25 @@ void logger_checkpoint(FlightState state, float altitude_m) {
     Serial.print(" m  records=");
     Serial.println(_count);
 
-    if (state == STATE_ARMED)   flog_preerase();
-    if (state == STATE_POWERED) flog_start();
+    if (state == STATE_ARMED)   flog_open(LOG_FLASH_PRELAUNCH_RECORDS);
+    if (state == STATE_IDLE)    flog_pause();                          // disarmed on the pad
+    if (state == STATE_POWERED) flog_open(LOG_FLASH_PRELAUNCH_RECORDS); // flew with SW401 open
 
     if (!_sd_ready) return;
 
-    FsFile f = _sd.open(_log_name, O_WRONLY | O_CREAT | O_APPEND);
-    if (!f) {
-        Serial.println("[LOGGER] Checkpoint write failed — could not open log file");
+    Checkpoint c = { millis(), rtc_get(), state, altitude_m };
+    if (state >= STATE_POWERED && state <= STATE_MAIN) {   // in flight: no SD access
+        if (_cp_count < CHECKPOINT_QUEUE) _cp_queue[_cp_count++] = c;
         return;
     }
-    f.print("T=");     f.print(millis());
-    f.print("  ");      f.print(STATE_NAMES[(int)state]);
-    f.print("  ALT=");  f.print(altitude_m, 1);
-    f.println(" m");
-    f.close();
+    checkpoint_write_sd(&c);
 }
 
 void logger_finalize() {
     if (_finalized) return;
     _finalized = true;
+
+    checkpoint_write_sd(nullptr);   // in-flight lines, if landing wasn't the trigger
 
     bool from_flash = flog_close();
 
@@ -668,8 +837,59 @@ void logger_finalize() {
     Serial.println(_csv_name);
 }
 
+bool logger_save_to_sd() {
+    if (_fl_state == FL_RECORDING) flog_pause();
+    if (_fl_state != FL_IDLE && _fl_state != FL_CLOSED) return false;   // no flash, or it failed
+    if (!_fl_unsaved || _fl_records == 0) return false;                  // nothing new in it
+    if (!_sd_ready) {
+        Serial.println("[LOGGER] No SD card this session — the flash log stays in flash "
+                       "(boot with a card in, or send U).");
+        return false;
+    }
+    Serial.print("[LOGGER] SW401 opened — copying the flash log to ");
+    Serial.print(_csv_name);
+    Serial.println(" (the loop is paused until it's done)...");
+    if (!flog_copy_to_sd(_csv_name)) {
+        Serial.println("[LOGGER] Copy failed — the log stays in flash (boot with a card in, or send U).");
+        return false;
+    }
+    find_filenames();                       // the next log gets the next slot
+    if (_fl_state == FL_CLOSED) _fl_state = FL_IDLE;   // a full region can start fresh at the next arming
+    return true;
+}
+
+void logger_clock_command() {
+    // The digits arrive with the C; allow a little time for a slow link.
+    char     buf[16];
+    uint8_t  n  = 0;
+    uint32_t t0 = millis();
+    while (millis() - t0 < 50) {
+        if (!Serial.available()) continue;
+        char c = Serial.read();
+        if (c == '\n' || c == '\r') break;
+        if (c < '0' || c > '9' || n >= sizeof(buf) - 1) { n = 0; break; }
+        buf[n++] = c;
+    }
+    buf[n] = 0;
+    uint32_t t = n ? strtoul(buf, nullptr, 10) : 0;
+    if (!clock_valid(t)) {
+        Serial.println("[CLOCK] Bad time — send C<local time as Unix seconds>, e.g. via tools/set_clock.py.");
+        return;
+    }
+    rtc_set(t);
+    Serial.print("[CLOCK] Set to ");
+    print_time(Serial, t);
+    Serial.println(".");
+}
+
 void logger_usb_dump() {
+    bool was_recording = (_fl_state == FL_RECORDING);
+    if (was_recording) {
+        Serial.println("[LOGGER] Pausing the flash log for the dump — the flight loop is blocked until it's done.");
+        flog_pause();
+    }
     dump_csv_over_serial(flog_has_flight());
+    if (was_recording) flog_open(0);
 }
 
 uint16_t logger_record_count() { return _count; }
