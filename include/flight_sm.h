@@ -27,7 +27,9 @@
 // stayed closed this long, so the crew walking away, the igniter going in
 // and the rail being touched can't count. Opening the switch disarms it,
 // and the next close starts the wait again.
+#ifndef ARM_SETTLE_MS
 #define ARM_SETTLE_MS              30000
+#endif
 //
 // The same window calibrates the accelerometer bias (main_control_loop.cpp):
 // the rocket starts and ends it at rest, so the true vertical accel averages
@@ -49,7 +51,9 @@
 // the hold. Well above the 1 g a rocket sitting on the rail reads.
 #define LAUNCH_ACCEL_THRESHOLD_G   1.5f
 #define LAUNCH_ACCEL_TAU_MS        40     // low-pass time constant on the launch accel
+#ifndef LAUNCH_CONFIRM_MS
 #define LAUNCH_CONFIRM_MS          500    // filtered accel must stay above LAUNCH_RELEASE_G this long
+#endif
 
 // Once latched, the hold is only broken if the filtered accel falls back
 // below this — not the trigger threshold — so vibration riding on a
@@ -58,6 +62,13 @@
 // passed is caught. Checked offline against the F-15 curve with up to
 // 1.5 g of vibration noise: a big gain in confirmations, no extra knocks.
 #define LAUNCH_RELEASE_G           1.2f
+
+// ...and only once it has stayed below LAUNCH_RELEASE_G this long. Strong
+// motor vibration can dip even the filtered accel under it for a few
+// samples, which used to cancel a real launch as a bump and centre the
+// gimbal early in the burn. The cost: knocks repeating faster than this
+// can join up into one long push.
+#define LAUNCH_RELEASE_MS          100
 
 // G2b — Climb backstop: a launch the accel trigger missed (odd motor, an
 // accelerometer problem, ignition during the 30 s settle) still shows up
@@ -171,6 +182,7 @@ typedef struct {
 
     uint32_t state_entry_ms;
     uint32_t launch_detect_ms;
+    uint32_t release_since_ms;  // launch latched but accel below LAUNCH_RELEASE_G since; 0 = not below
     uint32_t powered_entry_ms;  // time POWERED was entered; also the G7 timeout reference
 
     float    prev_velocity_ms;

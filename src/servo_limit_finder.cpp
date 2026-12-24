@@ -186,17 +186,16 @@ static void mark(bool high) {
     else                Serial.println("same as the code limit");
 }
 
-// Suggested symmetric limits: back off MARGIN_US from each stop, then the
-// closer side sets the span both ways. Same rule servo_driver.h already
-// follows: CENTER_US is fixed and the driver scales both sides alike.
-// Returns the span, or 0 if both stops aren't marked (lo/hi untouched).
-static int suggest(const Axis &a, int &lo, int &hi) {
-    if (!a.low || !a.high) return 0;
-    const int span = min(a.center_us - (a.low + MARGIN_US), (a.high - MARGIN_US) - a.center_us);
-    if (span <= 0) return 0;
-    lo = a.center_us - span;
-    hi = a.center_us + span;
-    return span;
+// Suggested limits: MARGIN_US back from each marked stop, each side on its
+// own. servo_driver.cpp takes uneven travel, so neither side is pulled in
+// to match the other. False if both stops aren't marked, or centre isn't
+// between the results (lo/hi untouched).
+static bool suggest(const Axis &a, int &lo, int &hi) {
+    if (!a.low || !a.high) return false;
+    if (a.low + MARGIN_US >= a.center_us || a.high - MARGIN_US <= a.center_us) return false;
+    lo = a.low + MARGIN_US;
+    hi = a.high - MARGIN_US;
+    return true;
 }
 
 static void print_define(const char *label, const char *what, int value, const char *why) {
@@ -211,7 +210,10 @@ static void print_results() {
         const int code_lo = a.center_us - a.code_min;
         const int code_hi = a.code_max - a.center_us;
         Serial.printf("%s (pin %d), centre %d us (fixed)\n", a.label, a.pin, a.center_us);
-        Serial.printf("  code now     %d .. %d us   (-%d / +%d)\n", a.code_min, a.code_max, code_lo, code_hi);
+        Serial.printf("  code now     %d .. %d us   (%+d / %+d)\n", a.code_min, a.code_max, -code_lo, code_hi);
+        if (code_lo <= 0 || code_hi <= 0)
+            Serial.println("  WARNING: centre is outside the code's MIN..MAX, so the flight and bench builds "
+                           "can't centre this axis. Mark both stops here and paste the new limits.");
         if (!a.low || !a.high) {
             Serial.printf("  %s stop not marked - keeping the current values\n\n",
                           (!a.low && !a.high) ? "LOW and HIGH" : !a.low ? "LOW" : "HIGH");
@@ -220,17 +222,14 @@ static void print_results() {
         Serial.printf("  hard stops   %d .. %d us   (-%d / +%d)\n",
                       a.low, a.high, a.center_us - a.low, a.high - a.center_us);
         int lo, hi;
-        const int span = suggest(a, lo, hi);
-        if (!span) {
+        if (!suggest(a, lo, hi)) {
             Serial.printf("  no travel left after the %d us margin - re-check the stops\n\n", MARGIN_US);
             continue;
         }
-        Serial.printf("  suggested    %d .. %d us   (+/-%d: %d us back from each stop, closer side sets both)\n",
-                      lo, hi, span, MARGIN_US);
-        const int gain = span - min(code_lo, code_hi);
-        Serial.printf("  vs code      %+d us each way\n", gain);
-        if (gain < 0)
-            Serial.println("  WARNING: the current code drives the servo past the stop you found - "
+        Serial.printf("  suggested    %d .. %d us   (-%d / +%d: %d us back from each stop)\n",
+                      lo, hi, a.center_us - lo, hi - a.center_us, MARGIN_US);
+        if (a.code_min < a.low || a.code_max > a.high)
+            Serial.println("  WARNING: the current code drives the servo past a stop you found - "
                            "update servo_driver.h before the next run.");
         Serial.println();
     }
@@ -240,8 +239,8 @@ static void print_results() {
         int lo = a.code_min, hi = a.code_max;
         char why_lo[64], why_hi[64];
         if (suggest(a, lo, hi)) {
-            snprintf(why_lo, sizeof(why_lo), "stop found at %d; %d us margin, symmetric", a.low, MARGIN_US);
-            snprintf(why_hi, sizeof(why_hi), "stop found at %d; %d us margin, symmetric", a.high, MARGIN_US);
+            snprintf(why_lo, sizeof(why_lo), "stop found at %d; %d us margin", a.low, MARGIN_US);
+            snprintf(why_hi, sizeof(why_hi), "stop found at %d; %d us margin", a.high, MARGIN_US);
         } else {
             snprintf(why_lo, sizeof(why_lo), "unchanged - not measured");
             snprintf(why_hi, sizeof(why_hi), "unchanged - not measured");

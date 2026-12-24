@@ -19,22 +19,21 @@ static float _pitch_us = SERVO_PITCH_CENTER_US;
 static float _yaw_us   = SERVO_YAW_CENTER_US;
 static bool  _enabled  = false;
 
-// One pulse width, clamped to the servo's measured stops. Resolution is a
-// global setting in the Teensy core, so it goes back to 8 bits afterwards.
-static void pwm_write_us(uint8_t pin, float us, float min_us, float max_us) {
-    us = constrain(us, min_us, max_us);
+// One pulse width. Resolution is a global setting in the Teensy core, so it
+// goes back to 8 bits afterwards.
+static void pwm_write_us(uint8_t pin, float us) {
     uint32_t duty = (uint32_t)(us * (float)(1u << SERVO_PWM_BITS) / SERVO_PERIOD_US + 0.5f);
     analogWriteResolution(SERVO_PWM_BITS);
     analogWrite(pin, duty);
     analogWriteResolution(DEFAULT_PWM_BITS);
 }
 
-// Nozzle angle [deg] to pulse width, applying the invert flag and clamping
-// to the axis's travel so it never commands past a limit.
-static float angle_to_us(float angle_deg, bool invert, float center_us, float span_us,
-                         float us_per_deg) {
+// Nozzle angle [deg] to pulse width: 0 is CENTER_US, and MIN_US / MAX_US
+// are the only limits.
+static float angle_to_us(float angle_deg, bool invert, float center_us, float us_per_deg,
+                         float min_us, float max_us) {
     const float a = invert ? -angle_deg : angle_deg;
-    return constrain(center_us + a * us_per_deg, center_us - span_us, center_us + span_us);
+    return constrain(center_us + a * us_per_deg, min_us, max_us);
 }
 
 void servo_init() {
@@ -53,23 +52,20 @@ void servo_init() {
 void servo_set_pitch(float angle_deg) {
     if (!_enabled) return;
     _pitch_us = angle_to_us(angle_deg, (bool)SERVO_PITCH_INVERT, SERVO_PITCH_CENTER_US,
-                            SERVO_PITCH_SPAN_US, SERVO_PITCH_US_PER_DEG);
-    pwm_write_us(SERVO_PITCH_PIN, _pitch_us, SERVO_PITCH_MIN_US, SERVO_PITCH_MAX_US);
+                            SERVO_PITCH_US_PER_DEG, SERVO_PITCH_MIN_US, SERVO_PITCH_MAX_US);
+    pwm_write_us(SERVO_PITCH_PIN, _pitch_us);
 }
 
 void servo_set_yaw(float angle_deg) {
     if (!_enabled) return;
     _yaw_us = angle_to_us(angle_deg, (bool)SERVO_YAW_INVERT, SERVO_YAW_CENTER_US,
-                          SERVO_YAW_SPAN_US, SERVO_YAW_US_PER_DEG);
-    pwm_write_us(SERVO_YAW_PIN, _yaw_us, SERVO_YAW_MIN_US, SERVO_YAW_MAX_US);
+                          SERVO_YAW_US_PER_DEG, SERVO_YAW_MIN_US, SERVO_YAW_MAX_US);
+    pwm_write_us(SERVO_YAW_PIN, _yaw_us);
 }
 
 void servo_center() {
-    if (!_enabled) return;
-    _pitch_us = SERVO_PITCH_CENTER_US;
-    _yaw_us   = SERVO_YAW_CENTER_US;
-    pwm_write_us(SERVO_PITCH_PIN, _pitch_us, SERVO_PITCH_MIN_US, SERVO_PITCH_MAX_US);
-    pwm_write_us(SERVO_YAW_PIN,   _yaw_us,   SERVO_YAW_MIN_US,   SERVO_YAW_MAX_US);
+    servo_set_pitch(0.0f);
+    servo_set_yaw(0.0f);
 }
 
 // Stop the pulses (output held low), like Servo::detach() — the servos go limp.

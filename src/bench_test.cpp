@@ -1572,8 +1572,10 @@ static void test_servos() {
 //   3. Z axis: rock the nose toward and away from you for as long as you
 //      like while the gimbal swings along Z in answer, then send Y or N for
 //      whether it went the right way in both directions. Nothing moves on
-//      until you answer. Then the X axis the same way.
-//  The gimbal runs exactly as in flight throughout — same rate, gains and
+//      until you answer. Then the X axis the same way. Only the axis being
+//      checked moves; the other servo is held at centre, so leaning a bit
+//      sideways can't blur the answer. B switches both on, as in flight.
+//  The axis being checked runs exactly as in flight — same rate, gains and
 //  limits: the flight attitude filter (mahrs_tick, 125 Hz) -> tip_a / tip_b
 //  -> pid_update with the flight gains and limits (each axis's full servo
 //  travel) -> servo_set_pitch / servo_set_yaw. Nothing is scaled up for
@@ -1666,11 +1668,15 @@ static bool tilt_tick(TiltRun *t) {
     return true;
 }
 
-// The flight loop's control step (main_control_loop.cpp, section 5).
+// The flight loop's control step (main_control_loop.cpp, section 5), for
+// the axes switched on. One that's off is held at centre, its PID kept reset.
 static void tilt_steer(const TiltRun *t, PIDController *pp, PIDController *py,
-                       float *pitch, float *yaw) {
-    *pitch = pid_update(pp, 0.0f, t->att.tip_a, TILT_DT);
-    *yaw   = pid_update(py, 0.0f, t->att.tip_b, TILT_DT);
+                       bool pitch_on, bool yaw_on, float *pitch, float *yaw) {
+    *pitch = *yaw = 0.0f;
+    if (pitch_on) *pitch = pid_update(pp, 0.0f, t->att.tip_a, TILT_DT);
+    else          pid_reset(pp);
+    if (yaw_on)   *yaw   = pid_update(py, 0.0f, t->att.tip_b, TILT_DT);
+    else          pid_reset(py);
     servo_set_pitch(*pitch);
     servo_set_yaw(*yaw);
 }
@@ -1734,9 +1740,13 @@ static bool tilt_axis(TiltRun *t, PIDController *pp, PIDController *py,
     Serial.println(F("  Send Y if it went that way in BOTH directions, N if not. Nothing moves"));
     Serial.print(F("  on until you answer — then "));
     Serial.println(last ? F("the test finishes.") : F("it's the X axis."));
+    Serial.print(F("  Only the ")); Serial.print(axis == 'Z' ? F("pitch") : F("yaw"));
+    Serial.print(F(" servo moves; ")); Serial.print(axis == 'Z' ? F("yaw") : F("pitch"));
+    Serial.println(F(" is held at centre. Send B to switch both on / off."));
 
     pid_reset(pp);   // a fresh start, as on the flight loop's TVC-enable edge
     pid_reset(py);
+    bool     both  = false;   // B: the other axis steers too
     float    pitch = 0.0f, yaw = 0.0f;
     float    pr_lean = NAN, pr_off = NAN, pr_cmd = NAN;   // NaN: nothing printed yet
     uint32_t last_print = 0;
@@ -1745,10 +1755,16 @@ static bool tilt_axis(TiltRun *t, PIDController *pp, PIDController *py,
         const int c = tilt_key();
         if (c == 'Y' || c == 'N') { out->answer = (char)c; break; }
         if (c == 'Q') { t->quit = true; return false; }
-        if (c) Serial.println(F("        ? Send Y, N or Q"));
+        if (c == 'B') {
+            both = !both;
+            Serial.println(both ? F("        Both axes live, as in flight")
+                                : F("        Other axis back to centre and held"));
+        } else if (c) {
+            Serial.println(F("        ? Send Y, N, B or Q"));
+        }
 
         if (!tilt_tick(t)) return false;
-        tilt_steer(t, pp, py, &pitch, &yaw);
+        tilt_steer(t, pp, py, both || axis == 'Z', both || axis == 'X', &pitch, &yaw);
 
         const float lean = axis == 'Z' ? t->lean_z : t->lean_x;
         const float off  = axis == 'Z' ? t->lean_x : t->lean_z;
@@ -1886,12 +1902,12 @@ static void test_tilt_response() {
     // --- 3. Rock each axis while the gimbal answers as in flight ---
     Serial.println();
     Serial.println(F("  Face the IMU side of the board, nose up: +Z is toward you, +X to your"));
-    Serial.println(F("  right. From here the gimbal runs exactly as in flight: 125 Hz, flight"));
+    Serial.println(F("  right. The axis being checked runs exactly as in flight: 125 Hz, flight"));
     Serial.print(F("  gains, limits of +/-")); Serial.print(SERVO_PITCH_MAX_ANGLE_DEG, 1);
-    Serial.print(F(" deg (+/-")); Serial.print(SERVO_PITCH_SPAN_US);
+    Serial.print(F(" deg (" BT_STR(SERVO_PITCH_MIN_US) ".." BT_STR(SERVO_PITCH_MAX_US)));
     Serial.print(F(" us) on pitch and +/-")); Serial.print(SERVO_YAW_MAX_ANGLE_DEG, 1);
-    Serial.print(F(" deg (+/-")); Serial.print(SERVO_YAW_SPAN_US); Serial.println(F(" us) on yaw:"));
-    Serial.println(F("  the full servo travel. Nothing is scaled up, so the swing grows with the"));
+    Serial.println(F(" deg (" BT_STR(SERVO_YAW_MIN_US) ".." BT_STR(SERVO_YAW_MAX_US) " us) on yaw:"));
+    Serial.println(F("  never past those limits. Nothing is scaled up, so the swing grows with the"));
     Serial.println(F("  lean and with how long you hold it. After a long hold the swing back"));
     Serial.println(F("  takes a few seconds (the integral term unwinding). The readout shows the"));
     Serial.println(F("  command, with (limit) when it's at full travel."));
@@ -2398,7 +2414,7 @@ static void test_pyro_fire() {
 //  Throw the flight computer (or the rocket) ~6 ft straight up, nose up,
 //  and catch it. The real sensors run through the flight loop's own
 //  estimation chain (IMU -> attitude filter -> vertical accel -> altitude
-//  estimator, the pad-still accel calibration and the pad-rest re-sync),
+//  estimator, with the accel calibration taken while it is held still),
 //  into the flight state machine — src/flight_sm.cpp itself, rebuilt by
 //  src/toss_fsm.cpp with only the altitude/speed/time gates scaled down
 //  to toss size. The deploy follows main_control_loop.cpp: fire on
@@ -2417,7 +2433,7 @@ static void test_pyro_fire() {
 //  arming here so a spent load is replaced before the next one):
 //    white LED  off = SW401 open · blinking = closed, cycle it to arm ·
 //               solid = armed, the next deploy fires PYRO1
-//    green LED  solid = pad rest latched, ready to throw
+//    green LED  solid = held still long enough, ready to throw
 //    red + tone the deploy (fired, or would have been)
 //    after landing: locator, then 2 chirps = PASS / 3 long tones = FAIL,
 //    3 red blinks = not saved (no SD card); then the next run starts.
@@ -2444,6 +2460,19 @@ static void test_pyro_fire() {
 #define TOSS_RESULT_MS        2500     // untethered: PASS/FAIL pattern length
 #define TOSS_NEXT_RUN_MS      3000     // untethered: pause before the next run
 #define TOSS_SD_MAX_FILES     999
+// Hold-still wait before the FSM is armed. Stands in for the 30 s SW401
+// settle, which is no use with the board in your hand. Once armed, only a
+// disturbance longer than TOSS_REST_LOSS_MS disarms it, so the start of a
+// throw doesn't.
+#define TOSS_REST_MS          2000
+#define TOSS_REST_LOSS_MS     500
+#define TOSS_REST_ACCEL_TOL_G 0.10f
+#define TOSS_REST_GYRO_DPS    5.0f
+#define TOSS_REST_UP_G        0.85f    // nose up
+// POWERED this long without a release was a jerk, not a throw: start over.
+// Otherwise the apogee timeout, measured from liftoff, could already have
+// run out and would deploy the moment it's thrown.
+#define TOSS_POWERED_MAX_MS   1000
 
 // Flight attitude filter calls the flight loop makes that the other tests don't.
 void  mahrs_set_phase(FlightState phase);
@@ -2526,14 +2555,13 @@ static void toss_print_threshold(Print &o, const char *name, float flight, float
 
 static void toss_print_thresholds(Print &o) {
     o.println(F("  The flight FSM with toss-sized gates (flight -> toss):"));
-    toss_print_threshold(o, "Launch accel hold [ms]       ", LAUNCH_ACCEL_MS,               toss::LAUNCH_ACCEL_MS_TOSS, 0);
-    toss_print_threshold(o, "Liftoff altitude gain [m]    ", LAUNCH_ALT_DELTA_M,            toss::LAUNCH_ALT_DELTA_M_TOSS, 1);
+    toss_print_threshold(o, "Launch accel hold [ms]       ", LAUNCH_CONFIRM_MS,             toss::LAUNCH_CONFIRM_MS_TOSS, 0);
     toss_print_threshold(o, "Flight-proof speed [m/s]     ", MIN_FLIGHT_VELOCITY_MS,        toss::MIN_FLIGHT_VELOCITY_MS_TOSS, 1);
     toss_print_threshold(o, "Coast before apogee [ms]     ", COAST_APOGEE_MIN_MS,           toss::COAST_APOGEE_MIN_MS_TOSS, 0);
     toss_print_threshold(o, "Apogee baro drop [m]         ", APOGEE_BARO_DROP_M,            toss::APOGEE_BARO_DROP_M_TOSS, 1);
     toss_print_threshold(o, "Apogee timeout [ms]          ", APOGEE_TIMEOUT_FROM_LAUNCH_MS, toss::APOGEE_TIMEOUT_FROM_LAUNCH_MS_TOSS, 0);
-    o.println(F("  Everything else - pad rest, the 1.8 g launch threshold, burnout, apogee"));
-    o.println(F("  logic, the deploy and landing detection - is the flight code as it flies."));
+    o.println(F("  A 2 s hold-still wait replaces the 30 s arming settle. Everything else -"));
+    o.println(F("  launch threshold, burnout, apogee logic, deploy, landing - is the flight code."));
 }
 
 // PASS/FAIL and why; *note is an extra remark or nullptr.
@@ -2541,8 +2569,8 @@ static bool toss_verdict(const TossResult &r, const char **msg, const char **not
     *note = r.quit ? "Stopped from the keyboard" : nullptr;
     if (r.aborted) { *msg = "FSM aborted - IMU fault on the pad"; return false; }
     if (!r.deploy_ms) {
-        if (!r.launch_trig_ms)            *msg = "No launch trigger - the throw never read 1.8 g along the airframe for 50 ms, or pad rest wasn't latched (green LED) first";
-        else if (!r.ev[STATE_POWERED].seen) *msg = "Launch never confirmed - the altitude estimate didn't gain 0.5 m within 1 s of the trigger";
+        if (!r.launch_trig_ms)            *msg = "No launch trigger - the throw never pushed past 1.5 g along the airframe for 100 ms, or the green LED wasn't on first";
+        else if (!r.ev[STATE_POWERED].seen) *msg = "Launch never confirmed - the push didn't last 100 ms";
         else if (!r.ev[STATE_APOGEE].seen)  *msg = "No apogee detected";
         else                                *msg = "Reached MAIN but the main never fired";
         return false;
@@ -2652,7 +2680,7 @@ static bool toss_save_sd(TossResult *r) {
 
 // --- One run --------------------------------------------------
 
-// Brings the sensors up, waits for pad rest and a toss, runs it through
+// Brings the sensors up, waits for it to be held still and a toss, runs it through
 // landing, and fills *r. live: PYRO1 may be driven. run != 0: untethered —
 // fires need toss_rearmed, the ground reference retries until it's still,
 // and the white LED shows SW401. Returns false if it couldn't start.
@@ -2665,7 +2693,7 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
     r->peak_alt = -1e9f;
     r->deploy_alt = NAN;
 
-    pinMode(PIN_LED_GREEN, OUTPUT); digitalWrite(PIN_LED_GREEN, LOW);   // flight_sm.cpp flashes it on pad rest
+    pinMode(PIN_LED_GREEN, OUTPUT); digitalWrite(PIN_LED_GREEN, LOW);   // flight_sm.cpp flashes it when launch detection arms
     pinMode(PIN_LED_RED,   OUTPUT); digitalWrite(PIN_LED_RED,   LOW);
     pinMode(PIN_LED_WHITE, OUTPUT); digitalWrite(PIN_LED_WHITE, LOW);
     analogReadResolution(12);
@@ -2685,7 +2713,7 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
     if (!lsm6dsox_init()) { fail("LSM6DSOX init failed - check SPI wiring"); pyro_safe_all(&pyro); return false; }
     GyroBias gyro_bias;
     if (!lsm6dsox_load_bias(&gyro_bias))
-        info("No saved gyro bias (zeroed) - if pad rest won't latch, calibrate the gyro in the flight firmware ('G')");
+        info("No saved gyro bias (zeroed) - if the green LED won't come on, calibrate the gyro in the flight firmware ('G')");
 
     AltEstimator alt_est;
     while (true) {
@@ -2727,14 +2755,16 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
 
     Serial.println();
     Serial.println(F("  1. Hold it NOSE UP and still in your hand until the green LED comes on"));
-    Serial.println(F("     (pad rest, 2 s). Moving it for over 0.5 s resets that - hold still again."));
+    Serial.println(F("     (2 s). Moving it for over 0.5 s resets that - hold still again."));
     Serial.println(F("  2. Throw it straight up ~6 ft in one smooth motion, little spin. Catch it."));
     Serial.println(F("  3. Set it down (or hold it still) for 5 s - landing detection."));
     Serial.println(F("  Send any key to stop. A rejected launch just goes back to step 1."));
     Serial.println();
 
     // --- The loop: main_control_loop.cpp sections 2-6, for what a toss exercises ---
-    bool     pad_still_prev = false, pad_rest_prev = false, detect_prev = false, ready_prev = false;
+    bool     launch_armed_prev = false, detect_prev = false, ready_prev = false;
+    uint32_t rest_start_ms = 0, unsettled_ms = 0;   // 0 = not resting / not disturbed
+    float    hold_alt = 0.0f;                       // altitude at the hold point
     bool     deploy_done = false, block_said = false, frozen = false;
     uint32_t show_until = 0;
 
@@ -2764,27 +2794,61 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
         float accel_vert_g = mahrs_vertical_accel_g(&imu);
 
         {
-            bool pad_still = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
-                             fsm.pad_rest_start_ms != 0;
-            if (pad_still && !pad_still_prev) alt_calibrate_reset(&alt_est);
-            if (pad_still) alt_calibrate_sample(&alt_est, accel_vert_g);
-            pad_still_prev = pad_still;
+            bool settled = imu.valid && fabsf(accel_mag_g - 1.0f) < TOSS_REST_ACCEL_TOL_G &&
+                           gyro_rate_dps < TOSS_REST_GYRO_DPS && accel_up_g > TOSS_REST_UP_G;
+            uint32_t stamp = now_ms ? now_ms : 1;
+            if (fsm.state == STATE_IDLE) {
+                if (!settled) {
+                    rest_start_ms = 0;
+                } else {
+                    if (rest_start_ms == 0) { rest_start_ms = stamp; alt_calibrate_reset(&alt_est); }
+                    alt_calibrate_sample(&alt_est, accel_vert_g);
+                    if (now_ms - rest_start_ms >= TOSS_REST_MS) {
+                        unsettled_ms = 0;
+                        toss_fsm_reset_climb_ref(&fsm);   // it may have been carried since the last hold
+                        toss_fsm_set_armed(&fsm, true);
+                    }
+                }
+            } else if (fsm.state == STATE_ARMED && fsm.launch_detect_ms == 0) {
+                if (settled)                unsettled_ms = 0;
+                else if (unsettled_ms == 0) unsettled_ms = stamp;
+                else if (now_ms - unsettled_ms >= TOSS_REST_LOSS_MS) {
+                    rest_start_ms = 0;
+                    toss_fsm_set_armed(&fsm, false);
+                }
+            }
         }
         alt_update(&alt_est, baro.valid ? baro.pressure_pa / 100.0f : NAN, accel_vert_g, dt);
 
         // 4. State machine
-        toss_fsm_update(&fsm, accel_up_g, alt_est.velocity_ms,
-                        accel_mag_g, gyro_rate_dps, alt_est.altitude_m, imu.valid);
+        // Not run in IDLE: there the flight code detects launches with no
+        // settle (the SW401-open failsafe), so picking the board up could
+        // count as one. An IMU fault still goes through, to abort.
+        if (fsm.state != STATE_IDLE || !imu.valid)
+            toss_fsm_update(&fsm, accel_up_g, alt_est.velocity_ms, accel_mag_g, gyro_rate_dps,
+                            alt_est.altitude_m, alt_est.baro_altitude_m, imu.valid);
 
         {
-            bool pad_rest_now = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
-                                fsm.pad_rest_satisfied;
-            if (pad_rest_now && !pad_rest_prev) {
-                if (alt_calibrate_finish(&alt_est)) toss_fsm_set_pad_rest_baseline(&fsm, alt_est.altitude_m);
-                else Serial.println(F("  [INFO] Accel calibration rejected (not upright/still) - bias learned from the baro"));
+            bool launch_armed_now = fsm.state == STATE_ARMED && fsm.launch_armed;
+            if (launch_armed_now && !launch_armed_prev) {
+                if (!alt_calibrate_finish(&alt_est))
+                    Serial.println(F("  [INFO] Accel calibration rejected (not upright/still) - bias learned from the baro"));
+                hold_alt = alt_est.altitude_m;
                 Serial.println(F("  >>> READY - THROW IT <<<"));
             }
-            pad_rest_prev = pad_rest_now;
+            launch_armed_prev = launch_armed_now;
+        }
+
+        if (fsm.state == STATE_POWERED && now_ms - fsm.powered_entry_ms >= TOSS_POWERED_MAX_MS) {
+            Serial.println(F("  [INFO] Pushed but never let go - not a throw. Hold still nose up to re-arm."));
+            toss_fsm_init(&fsm);
+            mahrs_set_phase(STATE_IDLE);
+            r->false_triggers++;
+            r->launch_trig_ms = 0;
+            r->ev[STATE_POWERED].seen = false;
+            r->tracking_peak = false;
+            r->peak_alt = -1e9f;
+            rest_start_ms = 0;
         }
 
         bool detect = fsm.launch_detect_ms != 0;
@@ -2793,8 +2857,8 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
             r->false_triggers++;
             r->launch_trig_ms = 0;
             Serial.print(F("  [INFO] Launch rejected (reason in the [FSM] line above) - altitude gain at that point "));
-            Serial.print(alt_est.altitude_m - fsm.pad_rest_baseline_alt_m, 2);
-            Serial.println(F(" m. Throw higher / straighter; hold still nose up to re-arm."));
+            Serial.print(alt_est.altitude_m - hold_alt, 2);
+            Serial.println(F(" m. Still armed - push harder and longer."));
         }
         detect_prev = detect;
 
@@ -2862,8 +2926,7 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
         }
 
         // Indicators: green solid while ready to throw; white = SW401 (untethered)
-        bool ready = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
-                     fsm.pad_rest_satisfied && fsm.launch_detect_ms == 0;
+        bool ready = fsm.state == STATE_ARMED && fsm.launch_armed && fsm.launch_detect_ms == 0;
         if (ready || ready_prev) digitalWriteFast(PIN_LED_GREEN, ready ? HIGH : LOW);
         ready_prev = ready;
         if (untethered) { toss_arm_poll(now_ms); toss_show_arm(now_ms); }
@@ -2893,7 +2956,7 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
     if (live) { pyro_clear_fired(&pyro); info("Fired flags cleared - EEPROM left as an unflown board"); }
     while (Serial.available()) Serial.read();
 
-    r->base  = fsm.pad_rest_baseline_alt_m;
+    r->base  = hold_alt;
     r->valid = true;
     if (fsm.state == STATE_LANDED) toss_play(BUZZ_LOCATOR, TOSS_LOCATOR_MS);
     return true;
@@ -3218,6 +3281,8 @@ void setup() {
 
 #ifdef TOSS_UNTETHERED
     if (!Serial) toss_untethered();   // no USB terminal: on battery, tossing — runs until a key arrives over USB
+#else
+    servo_init();   // centre and hold, as the flight firmware does at boot (they're limp until this)
 #endif
     print_menu();
 }

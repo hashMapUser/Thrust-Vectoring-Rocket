@@ -23,48 +23,39 @@
 // Per-axis PWM pulse widths [microseconds]. CENTER_US is the verified
 // neutral/trim position and is NOT to be moved to make the math convenient
 // — it stays fixed at whatever the physical zero-deflection point is.
-// MIN_US/MAX_US: hard stops re-measured 2026-11-19 with the servo_cal
-// limit finder (src/servo_limit_finder.cpp). Each limit sits 10 us inside
-// its stop so the servo isn't stalled against it at full deflection. The
-// stops are asymmetric around CENTER_US, so the farther side on each axis
-// is pulled in to match the closer (more constraining) side, because the
-// driver uses one span per axis for both directions (checked below). Pitch
-// and yaw are on separate linkages with different spans — do not collapse
-// these into shared constants.
-#define SERVO_PITCH_MIN_US      665    // pin 6 servo: stop at 525; pulled in to match the max side (±510us)
-#define SERVO_PITCH_MAX_US      1685   // pin 6 servo: stop at 1695 (closer side), 10us margin
-#define SERVO_PITCH_CENTER_US   1175   // pin 6 servo: fixed — do not change
+// Physically checked on the new gimbal, 2026-12. MIN_US / MAX_US are the
+// only limits the driver applies, and they needn't be the same distance
+// from CENTER_US. CENTER_US has to lie between them: every pulse is held
+// to MIN_US..MAX_US, the centre included.
+#define SERVO_PITCH_MIN_US      1465    // pin 6 servo: low limit
+#define SERVO_PITCH_MAX_US      1965   // pin 6 servo: high limit
+#define SERVO_PITCH_CENTER_US   1775   // pin 6 servo: nozzle straight
 
-#define SERVO_YAW_MIN_US        985    // pin 5 servo: stop at 625; pulled in to match the max side (±215us)
-#define SERVO_YAW_MAX_US        1415   // pin 5 servo: stop at 1425 (closer side), 10us margin
-#define SERVO_YAW_CENTER_US     1200   // pin 5 servo: fixed — do not change
+#define SERVO_YAW_MIN_US        1250     // pin 5 servo: low limit
+#define SERVO_YAW_MAX_US        1615   // pin 5 servo: high limit
+#define SERVO_YAW_CENTER_US     1450   // pin 5 servo: nozzle straight
 
-#if SERVO_PITCH_MAX_US - SERVO_PITCH_CENTER_US != SERVO_PITCH_CENTER_US - SERVO_PITCH_MIN_US || \
-    SERVO_YAW_MAX_US   - SERVO_YAW_CENTER_US   != SERVO_YAW_CENTER_US   - SERVO_YAW_MIN_US
-#error "SERVO_*_MIN_US / MAX_US must be symmetric about CENTER_US"
-#endif
-
-// Travel each side of centre [us].
-#define SERVO_PITCH_SPAN_US  (SERVO_PITCH_MAX_US - SERVO_PITCH_CENTER_US)
-#define SERVO_YAW_SPAN_US    (SERVO_YAW_MAX_US - SERVO_YAW_CENTER_US)
-
-// Nozzle deflection at full travel [deg], measured 2026-11-20: pitch swings
-// the nozzle ±7° along Z, yaw ±10° along X. Commands are in nozzle degrees
+// Nozzle deflection at full travel [deg]. NOT yet re-measured on the new
+// gimbal: ±7° pitch (along Z) and ±10° yaw (along X) are from the old one,
+// 2026-11-20. If they're wrong, every command is scaled wrong. Commands are in nozzle degrees
 // (the units tvc_sim tunes the gains in), and these are also the PID output
 // limits, so the controller can use all of the travel.
 #define SERVO_PITCH_MAX_ANGLE_DEG  7.0f
 #define SERVO_YAW_MAX_ANGLE_DEG    10.0f
 
-// Pulse width per degree of nozzle deflection (the linkage, taken as linear).
-#define SERVO_PITCH_US_PER_DEG  (SERVO_PITCH_SPAN_US / SERVO_PITCH_MAX_ANGLE_DEG)   // 72.9
-#define SERVO_YAW_US_PER_DEG    (SERVO_YAW_SPAN_US / SERVO_YAW_MAX_ANGLE_DEG)       // 21.5
+// Pulse width per degree of nozzle deflection (the linkage, taken as
+// linear): the whole MIN_US..MAX_US swing covers 2 x MAX_ANGLE_DEG. The
+// same both sides of centre; the side with less travel stops at its limit.
+#define SERVO_PITCH_US_PER_DEG  ((SERVO_PITCH_MAX_US - SERVO_PITCH_MIN_US) / (2.0f * SERVO_PITCH_MAX_ANGLE_DEG))
+#define SERVO_YAW_US_PER_DEG    ((SERVO_YAW_MAX_US - SERVO_YAW_MIN_US) / (2.0f * SERVO_YAW_MAX_ANGLE_DEG))
 
 // Direction invert flags: 0 = natural direction, 1 = negate the command.
-// NOT yet checked since the pitch/yaw outputs were swapped (2026-11-19):
+// Yaw flipped 2026-12-24: bench test I on the new gimbal showed the X axis
+// backwards. After any gimbal, linkage or servo change,
 // run bench test I, and if the nozzle swings TOWARD the lean on an axis,
 // flip that axis's flag.
 #define SERVO_PITCH_INVERT   0
-#define SERVO_YAW_INVERT     0
+#define SERVO_YAW_INVERT     1
 
 // --------------------------------------------------------
 // PUBLIC API

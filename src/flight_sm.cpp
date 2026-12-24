@@ -69,6 +69,7 @@ void fsm_init(FlightSM *fsm) {
     fsm->prev_state              = STATE_IDLE;
     fsm->state_entry_ms          = millis();
     fsm->launch_detect_ms        = 0;
+    fsm->release_since_ms        = 0;
     fsm->powered_entry_ms        = 0;
     fsm->prev_velocity_ms        = 0.0f;
     fsm->peak_velocity_ms        = 0.0f;
@@ -246,6 +247,7 @@ void fsm_update(FlightSM *fsm,
             if (fsm->launch_detect_ms == 0) {
                 if (fsm->axial_accel_g > LAUNCH_ACCEL_THRESHOLD_G) {
                     fsm->launch_detect_ms = now;
+                    fsm->release_since_ms = 0;
                     fsm->launch_seen      = true;
                     fsm->tvc_enabled      = true;   // steer from first motion, not just after confirmation
                     Serial.println(fsm->state == STATE_IDLE
@@ -253,13 +255,22 @@ void fsm_update(FlightSM *fsm,
                         : "[FSM] >> LAUNCH ACCEL DETECTED! TVC live. Waiting for it to hold...");
                 }
             } else if (fsm->axial_accel_g < LAUNCH_RELEASE_G) {
-                // Not sustained — a knock, not a motor. Detection stays
-                // armed, so a real launch right after can still trigger.
-                Serial.println("[FSM] >> Accel dropped before the hold time — treating as a bump.");
-                fsm->launch_detect_ms = 0;
-                fsm->tvc_enabled      = false;
-            } else if (now - fsm->launch_detect_ms >= LAUNCH_CONFIRM_MS) {
-                liftoff(fsm, now, "sustained thrust.");
+                // A short dip is motor vibration: keep steering and wait.
+                // Below for LAUNCH_RELEASE_MS is a knock, not a motor.
+                // Detection stays armed, so a real launch right after can
+                // still trigger.
+                if (fsm->release_since_ms == 0) {
+                    fsm->release_since_ms = now;
+                } else if (now - fsm->release_since_ms >= LAUNCH_RELEASE_MS) {
+                    Serial.println("[FSM] >> Accel dropped before the hold time — treating as a bump.");
+                    fsm->launch_detect_ms = 0;
+                    fsm->release_since_ms = 0;
+                    fsm->tvc_enabled      = false;
+                }
+            } else {
+                fsm->release_since_ms = 0;
+                if (now - fsm->launch_detect_ms >= LAUNCH_CONFIRM_MS)
+                    liftoff(fsm, now, "sustained thrust.");
             }
             break;
         }
