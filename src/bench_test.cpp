@@ -2034,6 +2034,29 @@ static void test_leds() {
 // the flash command set.
 #define BENCH_ARM_SENSE_DIVIDER_RATIO 0.3197f
 
+// The sense pin's own voltage: with no pull, then with the Teensy's weak
+// pulls (flight reads it with the pull-down). The 5.1K to GND should hold it within ~0.7 V of 0 with no load,
+// whichever pull is on; a pin that follows the pulls isn't reaching the divider.
+static float cont_pin_v(uint8_t pin, uint8_t mode) {
+    pinMode(pin, mode);
+    delay(20);
+    uint32_t acc = 0;
+    for (int i = 0; i < 64; i++) { acc += analogRead(pin); delayMicroseconds(200); }
+    return (float)acc / 64.0f * 3.30f / 4095.0f;
+}
+
+static void print_cont_pin(uint8_t pin, float pack_v) {
+    const float plain = cont_pin_v(pin, INPUT);
+    const float down  = cont_pin_v(pin, INPUT_PULLDOWN);
+    const float up    = cont_pin_v(pin, INPUT_PULLUP);
+    pinMode(pin, INPUT);
+    Serial.printf("    sense pin %d: %.3f V plain, %.3f V pull-down, %.3f V pull-up  (OK above %.3f V, "
+                  "~%.3f V with a match)\n", pin, plain, down, up,
+                  pack_v * PYRO_CONT_DIVIDER_RATIO * PYRO_CONT_FRACTION, pack_v * PYRO_CONT_DIVIDER_RATIO);
+    if (up - down > 1.5f)
+        Serial.println(F("    [WARN] The pin floats - the divider isn't reaching it, so this check means nothing"));
+}
+
 static void test_pyro_continuity() {
     print_banner("TEST C: Pyro Continuity (GREEN=OK, RED=OPEN, WHITE=testing)");
 
@@ -2045,6 +2068,10 @@ static void test_pyro_continuity() {
     digitalWrite(PIN_LED_RED,   LOW);
 
     analogReadResolution(12);
+    digitalWrite(PIN_PYRO1_FIRE, LOW);   // LOW before the drivers are enabled (see pyro_init)
+    digitalWrite(PIN_PYRO2_FIRE, LOW);
+    pinMode(PIN_PYRO1_FIRE, OUTPUT);
+    pinMode(PIN_PYRO2_FIRE, OUTPUT);
     pinMode(PIN_ARM_SENSE,   INPUT_PULLDOWN);   // as flight — an open pin reads 0 V, not junk
     pinMode(PIN_PYRO1_SENSE, INPUT);
     pinMode(PIN_PYRO2_SENSE, INPUT);
@@ -2061,8 +2088,8 @@ static void test_pyro_continuity() {
     }
 
     struct { const char *name; uint8_t sense_pin; } channels[] = {
-        { "PYRO1 (MAIN, used this flight)", PIN_PYRO1_SENSE },
-        { "PYRO2 (unused this flight)",     PIN_PYRO2_SENSE },
+        { MAIN_PYRO_NUM == 1 ? "PYRO1 (MAIN, used this flight)" : "PYRO1 (unused this flight)", PIN_PYRO1_SENSE },
+        { MAIN_PYRO_NUM == 2 ? "PYRO2 (MAIN, used this flight)" : "PYRO2 (unused this flight)", PIN_PYRO2_SENSE },
     };
 
     bool main_ok = false;
@@ -2071,11 +2098,12 @@ static void test_pyro_continuity() {
     for (uint8_t i = 0; i < 2; i++) {
         digitalWrite(PIN_LED_WHITE, HIGH);   // WHITE = this channel under test
         bool ok = pyro_check_continuity(channels[i].sense_pin, pack_v);
-        if (i == 0) main_ok = ok;
+        if (i + 1 == MAIN_PYRO_NUM) main_ok = ok;
         all_ok = all_ok && ok;
 
         Serial.print(F("  ")); Serial.print(channels[i].name);
         Serial.print(F(": ")); Serial.println(ok ? F("CONTINUITY OK") : F("OPEN / NO MATCH"));
+        print_cont_pin(channels[i].sense_pin, pack_v);
 
         digitalWrite(PIN_LED_GREEN, ok ? HIGH : LOW);
         digitalWrite(PIN_LED_RED,   ok ? LOW  : HIGH);
@@ -2095,7 +2123,7 @@ static void test_pyro_continuity() {
     if (all_ok) {
         pass("Pyro Continuity PASSED — both channels show continuity");
     } else if (main_ok) {
-        fail("Pyro Continuity — PYRO2 open (unused this flight, but check wiring)");
+        pass("Pyro Continuity PASSED — main chute (" MAIN_PYRO_NAME ") OK; " AUX_PYRO_NAME " is open (unused this flight)");
     } else {
         fail("Pyro Continuity — MAIN chute e-match reads OPEN. Do not arm.");
     }
@@ -2319,13 +2347,13 @@ static void test_pyro_fire() {
     PyroState pyro;
     pyro_init(&pyro);   // fire pins LOW before their drivers are enabled
 
-    Serial.println(F("  Channel? 1 = PYRO1 (main, pin 32)  2 = PYRO2 (pin 31)  anything else cancels"));
+    Serial.println(F("  Channel? 1 = PYRO1 (pin 32)  2 = PYRO2 (pin 31)  anything else cancels. Main chute = " MAIN_PYRO_NAME));
     while (Serial.available()) Serial.read();
     int ch = wait_key();
     if (ch != '1' && ch != '2') { info("Cancelled — nothing fired"); return; }
-    const bool    is_main   = (ch == '1');
-    const uint8_t fire_pin  = is_main ? PIN_PYRO1_FIRE  : PIN_PYRO2_FIRE;
-    const uint8_t sense_pin = is_main ? PIN_PYRO1_SENSE : PIN_PYRO2_SENSE;
+    const bool    is_main   = (ch == '0' + MAIN_PYRO_NUM);
+    const uint8_t fire_pin  = ch == '1' ? PIN_PYRO1_FIRE  : PIN_PYRO2_FIRE;
+    const uint8_t sense_pin = ch == '1' ? PIN_PYRO1_SENSE : PIN_PYRO2_SENSE;
 
     // --- Gate 1: pyro power at the load ---
     float arm_v        = avg_pin_v(PIN_ARM_SENSE);
@@ -2399,7 +2427,7 @@ static void test_pyro_fire() {
                  "from pin %d (a Teensy underside pad), the MOSFET, and PYRO PWR", fire_pin);
         fail(msg);
     } else if (!cont_after) {
-        pass(is_main ? "PYRO1 FIRED — MOSFET switched and the e-match burned open"
+        pass(ch == '1' ? "PYRO1 FIRED — MOSFET switched and the e-match burned open"
                      : "PYRO2 FIRED — MOSFET switched and the e-match burned open");
     } else {
         info("MOSFET switched, but the load is still intact. Expected for a bulb/resistor load — did "
@@ -2421,7 +2449,7 @@ static void test_pyro_fire() {
 //  entering MAIN, retry every tick until fired, pyro_update() every tick.
 //
 //  From the menu (T): D = dry run — nothing drives a pyro pin; the red LED
-//  and a tone mark the moment the main would fire. L = live — PYRO1 fires
+//  and a tone mark the moment the main would fire. L = live — the main channel fires
 //  through pyro_fire_main(), gated like test F (power at the load, typed
 //  FIRE).
 //
@@ -2432,7 +2460,7 @@ static void test_pyro_fire() {
 //  fire (the flight firmware's seen_disarmed rule, plus one fire per
 //  arming here so a spent load is replaced before the next one):
 //    white LED  off = SW401 open · blinking = closed, cycle it to arm ·
-//               solid = armed, the next deploy fires PYRO1
+//               solid = armed, the next deploy fires the main channel
 //    green LED  solid = held still long enough, ready to throw
 //    red + tone the deploy (fired, or would have been)
 //    after landing: locator, then 2 chirps = PASS / 3 long tones = FAIL,
@@ -2494,7 +2522,7 @@ typedef struct {
     bool        valid;           // a run has finished since boot
     uint16_t    run;             // untethered run number; 0 = started from the menu
     bool        live;            // the pyro pin could be driven
-    bool        fired;           // PYRO1 actually fired
+    bool        fired;           // the main channel actually fired
     bool        not_rearmed;     // live deploy reached, but SW401 hadn't been cycled — nothing driven
     bool        aborted, quit, tracking_peak;
     uint8_t     false_triggers;
@@ -2581,7 +2609,7 @@ static bool toss_verdict(const TossResult &r, const char **msg, const char **not
     }
     if ((int32_t)(r.deploy_ms - r.peak_ms) < 0) { *msg = "Deployed BEFORE the estimated peak - still climbing"; return false; }
     if (r.not_rearmed) {
-        *msg = "Deploy detected at the top, but PYRO1 NOT fired - SW401 wasn't cycled (open, then close) since power-up / the last fire";
+        *msg = "Deploy detected at the top, but " MAIN_PYRO_NAME " NOT fired - SW401 wasn't cycled (open, then close) since power-up / the last fire";
         return false;
     }
     if (r.peak_alt - r.deploy_alt > TOSS_LATE_DROP_M)
@@ -2604,9 +2632,9 @@ static void toss_report(Print &o, const TossResult &r) {
     o.println();
     o.print(F("  Output: "));
     if (!r.live)            o.println(F("dry run (no pyro pin driven)"));
-    else if (r.fired)       o.println(F("LIVE - PYRO1 fired"));
-    else if (r.not_rearmed) o.println(F("LIVE - PYRO1 NOT fired (SW401 not cycled)"));
-    else                    o.println(F("LIVE - PYRO1 not fired"));
+    else if (r.fired)       o.println(F("LIVE - " MAIN_PYRO_NAME " fired"));
+    else if (r.not_rearmed) o.println(F("LIVE - " MAIN_PYRO_NAME " NOT fired (SW401 not cycled)"));
+    else                    o.println(F("LIVE - " MAIN_PYRO_NAME " not fired"));
     toss_print_thresholds(o);
 
     uint32_t t0 = toss_t0(r);
@@ -2681,7 +2709,7 @@ static bool toss_save_sd(TossResult *r) {
 // --- One run --------------------------------------------------
 
 // Brings the sensors up, waits for it to be held still and a toss, runs it through
-// landing, and fills *r. live: PYRO1 may be driven. run != 0: untethered —
+// landing, and fills *r. live: the main channel may be driven. run != 0: untethered —
 // fires need toss_rearmed, the ground reference retries until it's still,
 // and the white LED shows SW401. Returns false if it couldn't start.
 static bool toss_run(bool live, uint16_t run, TossResult *r) {
@@ -2698,8 +2726,7 @@ static bool toss_run(bool live, uint16_t run, TossResult *r) {
     pinMode(PIN_LED_WHITE, OUTPUT); digitalWrite(PIN_LED_WHITE, LOW);
     analogReadResolution(12);
     pinMode(PIN_ARM_SENSE,   INPUT_PULLDOWN);   // as flight
-    pinMode(PIN_PYRO1_SENSE, INPUT);
-    pinMode(PIN_PYRO2_SENSE, INPUT);
+    pinMode(PIN_MAIN_SENSE, INPUT);
 
     PyroState pyro;
     pyro_init(&pyro);            // fire pins LOW before their drivers are enabled
@@ -2975,7 +3002,7 @@ static void test_toss() {
     toss_print_thresholds(Serial);
     Serial.println();
     Serial.println(F("  D = dry run (no pyro output - red LED + tone mark the deploy)"));
-    Serial.println(F("  L = live: fire PYRO1 (main) into a bench load - bulb/resistor or a loose"));
+    Serial.println(F("  L = live: fire " MAIN_PYRO_NAME " (main) into a bench load - bulb/resistor or a loose"));
     Serial.println(F("      e-match NOT in a charge. NEVER with a charge loaded."));
     Serial.println(F("  anything else cancels"));
     while (Serial.available()) Serial.read();
@@ -2988,17 +3015,17 @@ static void test_toss() {
         analogReadResolution(12);
         PyroState pyro;
         pyro_init(&pyro);        // fire pins driven LOW before anything else
-        pinMode(PIN_PYRO1_SENSE, INPUT);
-        float sense_v = avg_pin_v(PIN_PYRO1_SENSE);
-        Serial.print(F("  PYRO1 continuity sense: ")); Serial.print(sense_v, 2);
+        pinMode(PIN_MAIN_SENSE, INPUT);
+        float sense_v = avg_pin_v(PIN_MAIN_SENSE);
+        Serial.print(F("  " MAIN_PYRO_NAME " continuity sense: ")); Serial.print(sense_v, 2);
         Serial.print(F(" V -> pack at the load ")); Serial.print(sense_v / PYRO_CONT_DIVIDER_RATIO, 2);
         Serial.println(F(" V"));
         if (sense_v < PYRO_TEST_MIN_SENSE_V) {
-            fail("No pyro power at the PYRO1 load - connect the pyro battery, close SW401 and connect "
+            fail("No pyro power at the " MAIN_PYRO_NAME " load - connect the pyro battery, close SW401 and connect "
                  "the bench load, then re-run T (or use D for a dry run)");
             return;
         }
-        Serial.println(F("  Type FIRE (capitals) to let this toss fire PYRO1 - anything else cancels (30 s)."));
+        Serial.println(F("  Type FIRE (capitals) to let this toss fire " MAIN_PYRO_NAME " - anything else cancels (30 s)."));
         while (Serial.available()) Serial.read();
         if (!read_fire_word()) { info("Cancelled - nothing will fire"); return; }
     }

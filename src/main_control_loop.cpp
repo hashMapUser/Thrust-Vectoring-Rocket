@@ -20,6 +20,7 @@ extern "C" const buzzer_hal_t BUZZER_HAL_TEENSY;
 #include "logger.h"
 #include "telemetry.h"
 #include "flight_resume.h"
+#include "fault_log.h"
 
 #ifdef SIM_MODE
 #include "sim_hil.h"   // bench simulation build only — see platformio.ini [env:flight_sim]
@@ -125,10 +126,17 @@ static bool     arm_prev      = false;
 static bool     seen_disarmed = false;   // latches once SW401 has read OFF since boot
 static bool     cont_open     = false;   // e-match read OPEN at the last arming edge — picks the buzzer pattern
 // SW401 closed while the FSM already thinks it's flying (a false liftoff on
-// the ground): the arming is ignored, so the fired flags aren't cleared and
-// launch detection is gone. Latched until reboot; the buzzer plays the
-// fault pattern instead of the armed chirps so the crew knows it's a no-go.
+// the ground): the pyros are safed and the FSM aborts, because otherwise it
+// carries on to "apogee" and fires the main with the switch closed. Latched
+// until reboot; the buzzer plays the fault pattern so the crew knows.
 static bool     arm_refused   = false;
+static bool     pad_armed     = false;   // SW401 state the FSM last had on the pad — how liftoff was called
+static uint32_t arm_open_ms   = 0;       // when SW401 last (debounced) opened
+// After an ARMED liftoff, a re-close only counts as a hand on the switch if
+// it was open this long and the rocket never got up to flight speed. A
+// flickering sense line in a real flight must not cost the chute.
+#define ARM_REFUSE_OPEN_MS  1000
+static bool     arm_closing   = false;   // reads closed, debounce not finished — main fire waits (it's retried every loop)
 
 // White LED heartbeat — blinks for as long as the flight firmware is
 // running, so the build on the board is identifiable without a laptop.
@@ -136,6 +144,58 @@ static bool     arm_refused   = false;
 
 static inline void heartbeat_update(uint32_t now_ms) {
     digitalWriteFast(PIN_LED_WHITE, ((now_ms / HEARTBEAT_HALF_PERIOD_MS) & 1) ? HIGH : LOW);
+}
+
+// --- FAULT REPORTING ---
+// Saved to EEPROM when it happens (fault_log.h), and while the board is in
+// a fault: red LED on, report repeated over USB, and with USB plugged in the
+// fault tones play with SW401 open too, so the bench shows what the pad hears.
+#define FAULT_REPEAT_MS 5000
+extern "C" volatile uint8_t usb_configuration;   // Teensy core: nonzero once a USB host has set us up
+
+static FaultRecord fault_now     = {};      // latest fault (or false launch waiting to be judged)
+static bool        fault_active  = false;
+static uint8_t     boot_stages   = 0;       // FAULT_F_STAGES / FAULT_F_OK_*
+
+// Note whether the IMU still answers, settings intact, at a step of setup().
+static void boot_stage(uint8_t ok_bit) {
+    uint8_t who, ctrl1;
+    lsm6dsox_probe(&who, &ctrl1);
+    boot_stages |= FAULT_F_STAGES;
+    if (who == LSM6DSOX_CHIP_ID && ctrl1 == LSM6DSOX_XL_833HZ_16G) boot_stages |= ok_bit;
+}
+static bool        fault_usb_up  = false;   // serial monitor was open last tick
+static uint32_t    fault_said_ms = 0;
+
+static void fault_capture(uint8_t cause, const LSM6DSOX_Data *d, uint32_t now_ms) {
+    FaultRecord r = {};
+    r.cause     = cause;
+    r.flags     = boot_stages;
+    r.flags    |= (usb_configuration ? FAULT_F_USB : 0) | (arm_now ? FAULT_F_ARMED : 0) |
+                  (cause == FAULT_FALSE_LAUNCH && fsm.liftoff_by_climb ? FAULT_F_CLIMB : 0);
+    r.uptime_ms = now_ms;
+    r.pack_v    = read_pack_voltage();
+    lsm6dsox_probe(&r.imu_who, &r.imu_ctrl1);
+    if (d) {
+        r.a[0] = d->ax; r.a[1] = d->ay; r.a[2] = d->az;
+        r.g[0] = d->gx; r.g[1] = d->gy; r.g[2] = d->gz;
+        r.baro_alt_m = alt_est.baro_altitude_m;
+    }
+    fault_now = r;
+}
+
+// Saved faults when a serial monitor opens; the live one every few seconds.
+static void fault_report(uint32_t now_ms) {
+    bool up = (bool)Serial;
+    if (up && !fault_usb_up) {
+        fault_log_dump();
+        fault_said_ms = now_ms;
+    } else if (up && fault_active && now_ms - fault_said_ms >= FAULT_REPEAT_MS) {
+        fault_said_ms = now_ms;
+        Serial.println("[FAULT] NOT FLYABLE - fault active now:");
+        fault_log_print(&fault_now);
+    }
+    fault_usb_up = up;
 }
 
 // Accel samples averaged to seed the attitude filter at boot (~50 ms).
@@ -276,13 +336,13 @@ void setup() {
     }
 
     // 1. ANALOG + PIN SETUP
-    analogReadResolution(12);   // 12-bit ADC for ARM_SENSE, PYRO1_SENSE
+    analogReadResolution(12);   // 12-bit ADC for ARM_SENSE and pyro continuity
     // Pull-down so an unconnected ARM_SENSE reads 0 V (safe). Left as plain
     // INPUT it floats up past ARM_SENSE_ARMED_V and reads as SW401 closed —
     // bench test 'A' shows it. With the divider fitted, the ~100k sits in
     // parallel with the 4.7K and pack voltage reads ~3% low.
     pinMode(PIN_ARM_SENSE, INPUT_PULLDOWN);
-    pinMode(PIN_PYRO1_SENSE, INPUT);   // main-chute continuity sense; channel 2 unused this flight
+    pinMode(PIN_MAIN_SENSE, INPUT);   // main-chute continuity sense; the other channel is unused this flight
 
     // IMU CS must be HIGH before SPI.begin() (keeps CS deasserted during bus init)
     pinMode(PIN_IMU_CS, OUTPUT);
@@ -348,8 +408,16 @@ void setup() {
         Serial.println("[FAULT] LSM6DSOX init failed — check SPI wiring");
         // In the air, carry on without it: the FSM flags the IMU fault,
         // drops TVC and still runs the baro/timeout recovery path.
+        if (!resuming) {
+            fault_capture(FAULT_IMU_BOOT, nullptr, millis());
+            fault_log_save(&fault_now);
+            fault_active = true;
+        }
         if (!resuming) while (true) {
             digitalWriteFast(PIN_LED_RED, ((millis() / 100) & 1) ? HIGH : LOW);
+            fault_report(millis());
+            buzzer_set(&buzz, (usb_configuration || read_arm_sense_v() > ARM_SENSE_ARMED_V) ? BUZZ_FAULT : BUZZ_SILENT);
+            buzzer_update(&buzz);
             wdt.feed();   // a deliberate halt on the pad, not a hang — stay here
             delay(10);
         }
@@ -357,12 +425,17 @@ void setup() {
     lsm6dsox_load_bias(&gyro_bias);
 
     servo_init();
+    if (!resuming) {
+        delay(300);   // the servos are moving to centre: their biggest current draw at boot
+        boot_stage(FAULT_F_OK_SERVO);
+    }
 
     // 4. LOGGER — on a resume, only the flash comes back up (SD init can
     // block for seconds on a bad card): the flight keeps appending to the
     // flash log, and the next normal boot copies it to the card.
     if (!resuming) logger_init();
     else           logger_resume();
+    if (!resuming) boot_stage(FAULT_F_OK_LOGGER);
 
     // 5. ALTITUDE ESTIMATOR INIT
     // Boot ground reference, averaged over ALT_GROUND_SAMPLES fresh baro
@@ -449,6 +522,8 @@ void setup() {
     sim_after_setup(&pyros, resuming);   // EEPROM write + menu: before the 500 ms window starts
 #endif
 
+    if (!resuming) boot_stage(FAULT_F_OK_BOOT);
+
     // 7. WATCHDOG — tightened to 500 ms, the last step before the loop,
     // which feeds it every iteration.
     // On watchdog reset, setup() runs again: pyro pins go LOW first via
@@ -473,8 +548,9 @@ void loop() {
 
     // ── 1. ARMING SWITCH (SW401) ───────────────────────────────
     // The switch is the real safety interlock (it cuts PYRO PWR); this
-    // block only ever REPORTS its state and drives EEPROM/display/buzzer
-    // side effects — it must never gate whether a pyro can fire. Debounced
+    // block reports its state and drives EEPROM/display/buzzer side effects.
+    // It gates the pyros in one case only: the switch being closed by hand
+    // after a false launch on the ground, which safes them. Debounced
     // ~100 ms; threshold sits between 0 V (safe) and ~2.69 V (armed, 2S pack).
     {
         bool arm_raw = read_arm_sense_v() > ARM_SENSE_ARMED_V;
@@ -482,6 +558,10 @@ void loop() {
         if ((now_ms - arm_edge_ms) >= ARM_DEBOUNCE_MS) arm_now = arm_raw;
 
         if (!arm_now) seen_disarmed = true;
+        if (!arm_now && arm_prev) arm_open_ms = now_ms;
+        if (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) pad_armed = fsm.state == STATE_ARMED;
+        bool on_ground = !pad_armed || (fsm.peak_velocity_ms <= MIN_FLIGHT_VELOCITY_MS &&
+                                        now_ms - arm_open_ms >= ARM_REFUSE_OPEN_MS);
 
         // "On the pad" = launch hasn't even started latching. Once
         // launch_detect_ms is running (or later), SW401 transitions are
@@ -495,7 +575,7 @@ void loop() {
             // clear the fired flags; see the seen_disarmed gate).
             pyro_clear_fired(&pyros);
             float pack_v  = read_pack_voltage();
-            bool  cont_ok = pyro_check_continuity(PIN_PYRO1_SENSE, pack_v);
+            bool  cont_ok = pyro_check_continuity(PIN_MAIN_SENSE, pack_v);
             fsm_set_armed(&fsm, true);
             cont_open = !cont_ok;
 #ifdef HOLD_DOWN_TEST
@@ -509,7 +589,7 @@ void loop() {
                                "but take the ejection charge out for a static fire.");
             hold_countdown_ms = 0;
 #endif
-            Serial.print("[ARM] SW401 CLOSED — new flight armed. Continuity: ");
+            Serial.print("[ARM] SW401 CLOSED — new flight armed. " MAIN_PYRO_NAME " (main) Continuity: ");
             Serial.print(cont_ok ? "OK" : "OPEN");
             Serial.print("  pack=");
             Serial.print(pack_v, 2);
@@ -530,16 +610,31 @@ void loop() {
         } else if (!arm_now && arm_prev && fsm.state >= STATE_POWERED && fsm.state <= STATE_MAIN) {
             Serial.println("[ARM] SW401 OPEN after launch — the log goes to the SD card once the rocket is down and still.");
         } else if (arm_now && !arm_prev && fsm.state >= STATE_POWERED && fsm.state <= STATE_MAIN &&
-                   !fsm.resumed) {
-            // The switch can't be closed in flight, so this is a false
+                   !fsm.resumed && on_ground) {
+            // Nobody can close the switch in flight, so this is a false
             // liftoff on the ground. (A watchdog resume boots with it
             // already closed — that's the !fsm.resumed.)
+            // Pyro power is now live with the FSM on its way to a deploy
+            // (the apogee timeout alone gets there), so shut it all down.
             arm_refused = true;
             Serial.print("[ARM] SW401 CLOSED but the FSM is in ");
             Serial.print(STATE_NAMES[fsm.state]);
-            Serial.println(" — NOT armed. No-go: open SW401 and power-cycle.");
+            Serial.println(" — NOT armed, pyros safed. No-go: open SW401 and power-cycle.");
+            pyro_safe_all(&pyros);
+            fsm_abort(&fsm);
         }
-        arm_prev = arm_now;
+        // An edge while a launch trigger is being confirmed waits for the
+        // answer: a bump then arms/disarms as normal, a liftoff is handled
+        // above. Consuming it here would lose it.
+        bool confirming = (fsm.state == STATE_IDLE || fsm.state == STATE_ARMED) &&
+                          fsm.launch_detect_ms != 0;
+        if (!confirming) arm_prev = arm_now;
+        // Closed, but still inside the debounce: hold any fire until the
+        // block above has ruled on it.
+        arm_closing = arm_raw && !arm_now;
+        // A false launch's deploy pulse, started with the switch open, must
+        // not still be on as the switch closes.
+        if (arm_closing && !pad_armed && pyros.main_firing) pyro_safe_all(&pyros);
     }
 
     // ── 1b. SD CARD HOT-SWAP ───────────────────────────────────
@@ -596,6 +691,10 @@ void loop() {
             logger_usb_dump();
         } else if (c == 'C') {
             logger_clock_command();   // C<unix time>: sets the clock that dates the SD files
+        } else if (c == 'E') {
+            fault_log_dump();
+        } else if (c == 'e') {
+            if (fsm.state == STATE_IDLE || fsm.state == STATE_ABORT) fault_log_clear();   // EEPROM write: ground only
         }
 #ifdef SIM_MODE
         else {
@@ -779,6 +878,32 @@ void loop() {
         resume_save(&r);
     }
 
+    // Faults. A liftoff called with SW401 open is only noted: it may be a
+    // real unarmed launch. Closing the switch on it (arm_refused) proves it
+    // false, and that's when it is saved.
+    if (state_changed) {
+        if (fsm.state == STATE_POWERED && !pad_armed) {
+            fault_capture(FAULT_FALSE_LAUNCH, &imu_data, now_ms);
+        } else if (fsm.state == STATE_ABORT && !fault_active) {
+            if (arm_refused) {
+                if (fault_now.cause != FAULT_FALSE_LAUNCH) fault_capture(FAULT_FALSE_LAUNCH, &imu_data, now_ms);
+                fault_active = true;
+            } else if (fsm.imu_fault) {
+                fault_capture(FAULT_IMU_PAD, &imu_data, now_ms);
+                fault_active = true;
+            }
+            if (fault_active) {
+                pyro_safe_all(&pyros);   // before the EEPROM write, which can stall
+                fault_log_save(&fault_now);
+                digitalWriteFast(PIN_LED_RED, HIGH);
+                Serial.println("[FAULT] NOT FLYABLE - saved:");
+                fault_log_print(&fault_now);
+                fault_said_ms = now_ms;
+            }
+        }
+    }
+    fault_report(now_ms);
+
     if (state_changed) {
         mahrs_set_phase(fsm.state);
         logger_checkpoint(fsm.state, alt_est.altitude_m);
@@ -793,7 +918,7 @@ void loop() {
                 // until it actually fires (pyro_fire_main() can decline —
                 // e.g. not armed — and this is a one-shot switch block).
 #ifndef HOLD_DOWN_TEST
-                pyro_fire_main(&pyros, alt_est.altitude_m);
+                if (!arm_closing) pyro_fire_main(&pyros, alt_est.altitude_m);
 #endif
                 break;
             case STATE_LANDED:
@@ -866,7 +991,7 @@ void loop() {
     // legitimately decline once (e.g. transient not-armed) with nothing
     // else that would ever ask again.
 #ifndef HOLD_DOWN_TEST   // the hold-down build never fires the ejection charge
-    if (fsm.state == STATE_MAIN && !pyros.main_fired) {
+    if (fsm.state == STATE_MAIN && !pyros.main_fired && !arm_closing) {
         pyro_fire_main(&pyros, alt_est.altitude_m);
     }
 #endif
@@ -881,6 +1006,7 @@ void loop() {
     // beep that marks the end of the 30 s arming settle, cut short if the
     // switch opens or the state leaves ARMED; and the fault pattern when
     // the board can't fly — ABORT, or an arming it refused (arm_refused).
+    // With USB plugged in, the fault pattern plays with the switch open too.
     {
         if (ready_beep_ms != 0 &&
             (!arm_now || fsm.state != STATE_ARMED || now_ms - ready_beep_ms >= BUZZ_LAUNCH_READY_MS))
@@ -898,6 +1024,7 @@ void loop() {
 #endif
             else                           want = cont_open ? BUZZ_CONT_OPEN : BUZZ_ARMED;
         }
+        else if (fault_active && usb_configuration) want = BUZZ_FAULT;   // on the bench, switch open too
         buzzer_set(&buzz, want);
     }
     buzzer_update(&buzz);

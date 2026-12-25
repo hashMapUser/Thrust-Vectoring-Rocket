@@ -16,6 +16,7 @@
 //   10-23  gyro bias      (lsm6dsox.h — magic + 3 floats)
 //   30-33  pyro fired flags (pyro.h — rewritten on every SW401 arming)
 //   40-65  mag calibration  (magic + 6 floats)
+//   300-   saved faults     (fault_log.h)
 // Must not overlap pyro: it used to sit at 30 too, so every arming
 // wiped the saved calibration.
 #define MAG_CALIB_EEPROM_ADDR    40

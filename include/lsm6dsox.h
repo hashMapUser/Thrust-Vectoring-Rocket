@@ -142,6 +142,9 @@ typedef struct {
  */
 bool lsm6dsox_init();
 
+/** Read back WHO_AM_I and CTRL1_XL, to tell a silent chip from one that lost its settings. */
+void lsm6dsox_probe(uint8_t *who, uint8_t *ctrl1);
+
 /**
  * Collect GYRO_CALIB_SAMPLES readings with the board perfectly still
  * and compute the mean offset on each axis.

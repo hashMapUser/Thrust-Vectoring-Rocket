@@ -75,12 +75,12 @@ void setup() {
     Serial.begin(115200);
     while (!Serial && millis() < 3000) {}
 
-    // ARM_SENSE / PYRO1_SENSE — see the arming-switch block in loop()
+    // ARM_SENSE / main-chute sense — see the arming-switch block in loop()
     analogReadResolution(12);
     // Pull-down so an unconnected ARM_SENSE reads 0 V — see
     // main_control_loop.cpp's setup().
     pinMode(PIN_ARM_SENSE, INPUT_PULLDOWN);
-    pinMode(PIN_PYRO1_SENSE, INPUT);
+    pinMode(PIN_MAIN_SENSE, INPUT);
 
     // IMU CS must be HIGH before SPI.begin()
     pinMode(PIN_IMU_CS, OUTPUT);
@@ -204,7 +204,7 @@ void loop() {
         if (on_pad && arm_now && !arm_prev && seen_disarmed) {
             pyro_clear_fired(&pyros);
             float pack_v  = read_pack_voltage();
-            bool  cont_ok = pyro_check_continuity(PIN_PYRO1_SENSE, pack_v);
+            bool  cont_ok = pyro_check_continuity(PIN_MAIN_SENSE, pack_v);
             cont_open = !cont_ok;
             Serial.print("[ARM] SW401 CLOSED — new flight armed. Continuity: ");
             Serial.println(cont_ok ? "OK" : "OPEN");

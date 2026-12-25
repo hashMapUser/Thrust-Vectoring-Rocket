@@ -40,8 +40,8 @@
 // Measured resonant peak for this board's transducer.
 // Sweep 1500-4500 Hz on the bench and update to the loudest frequency.
 #define BUZZER_FREQ_HZ   2500   /* SMT-0840-T — re-measure with the bench sweep ('B') and tune if this board's peak differs */
-#define PIN_PYRO1_FIRE   32   // main chute (single-deploy flight)
-#define PIN_PYRO2_FIRE   31   // unused this flight
+#define PIN_PYRO1_FIRE   32   // which channel does what: see PYRO CHANNEL ROLES below
+#define PIN_PYRO2_FIRE   31
 
 // --- Status LEDs ---
 #define PIN_LED_GREEN    4
@@ -54,10 +54,32 @@
 
 // --- Pyro continuity sense (analog in) ---
 // Both channels have ADC (A8/A9) and populated 15K/5.1K dividers — see
-// pyro_check_continuity() in pyro.cpp. Only channel 1 (main chute) is
-// checked this flight; channel 2 is unused.
+// pyro_check_continuity() in pyro.cpp. Only the main chute channel is
+// checked this flight; the other is unused.
 #define PIN_PYRO1_SENSE  22   // A8
 #define PIN_PYRO2_SENSE  23   // A9
+
+// --- PYRO CHANNEL ROLES ---
+// The one place that says which channel fires the main chute; everything
+// else uses these names. Main moved to PYRO2 on 2026-12-24: PYRO1's sense
+// pin has lost its divider on this board, so its e-match can't be checked.
+// The hold-down build never fires the main and keeps the motor igniter on
+// PYRO2 — so take the ejection charge off PYRO2 before using that build.
+#ifdef HOLD_DOWN_TEST
+#define PIN_MAIN_FIRE    PIN_PYRO1_FIRE
+#define PIN_MAIN_SENSE   PIN_PYRO1_SENSE
+#define PIN_AUX_FIRE     PIN_PYRO2_FIRE
+#define MAIN_PYRO_NUM    1
+#define MAIN_PYRO_NAME   "PYRO1"
+#define AUX_PYRO_NAME    "PYRO2"
+#else
+#define PIN_MAIN_FIRE    PIN_PYRO2_FIRE
+#define PIN_MAIN_SENSE   PIN_PYRO2_SENSE
+#define PIN_AUX_FIRE     PIN_PYRO1_FIRE
+#define MAIN_PYRO_NUM    2
+#define MAIN_PYRO_NAME   "PYRO2"
+#define AUX_PYRO_NAME    "PYRO1"
+#endif
 
 // --- Documented-only pins (do not drive during flight) ---
 // PIN_BAT_VOLTAGE    = 14  (A0, analog — no firmware use this revision)

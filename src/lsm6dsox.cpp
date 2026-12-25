@@ -116,6 +116,11 @@ bool lsm6dsox_init() {
     return true;
 }
 
+void lsm6dsox_probe(uint8_t *who, uint8_t *ctrl1) {
+    *who   = read_register(LSM6DSOX_REG_WHO_AM_I);
+    *ctrl1 = read_register(LSM6DSOX_REG_CTRL1_XL);
+}
+
 // Consecutive-sample fault tracking — see LSM6DSOX_FROZEN_STREAK /
 // LSM6DSOX_FAULT_STREAK in lsm6dsox.h for why this is streak-based rather
 // than a single-sample check.

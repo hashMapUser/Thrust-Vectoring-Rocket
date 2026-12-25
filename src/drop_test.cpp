@@ -63,7 +63,7 @@ extern "C" const buzzer_hal_t BUZZER_HAL_TEENSY;
 #define DROP_RATE_WINDOW     22      // samples (~0.3 s at 75 Hz) the fall rate is measured over
 #define DROP_REF_TAU_S       2.0f    // reference follows slow changes (walking, wind)
 #define DROP_LOG_AFTER_MS    20000   // keep logging this long after firing, then save to SD
-#define DROP_FIRE_BOTH       1       // 1: fire PYRO1 and PYRO2; 0: PYRO1 only
+#define DROP_FIRE_BOTH       1       // 1: fire PYRO1 and PYRO2; 0: main channel only
 
 #define LOOP_INTERVAL_US     8000    // 125 Hz
 
@@ -167,7 +167,7 @@ void setup() {
 
     analogReadResolution(12);
     pinMode(PIN_ARM_SENSE, INPUT_PULLDOWN);
-    pinMode(PIN_PYRO1_SENSE, INPUT);
+    pinMode(PIN_MAIN_SENSE, INPUT);
     pinMode(PIN_IMU_CS, OUTPUT);
     digitalWrite(PIN_IMU_CS, HIGH);
     pinMode(PIN_LED_RED, OUTPUT);
@@ -232,7 +232,7 @@ void loop() {
     if (arm_now && !arm_prev && seen_open && state == DT_SAFE) {
         pyro_clear_fired(&pyros);
         float pack_v = read_arm_sense_v() / ARM_SENSE_DIVIDER_RATIO;
-        cont_open = !pyro_check_continuity(PIN_PYRO1_SENSE, pack_v);
+        cont_open = !pyro_check_continuity(PIN_MAIN_SENSE, pack_v);
         Serial.print("[ARM] SW401 CLOSED. Continuity: ");
         Serial.print(cont_open ? "OPEN" : "OK");
         Serial.print("  pack=");

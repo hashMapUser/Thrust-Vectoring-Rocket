@@ -61,8 +61,8 @@ MAX_FLAGS_SHOWN = 2
 INOP_REASON = {
     "FLASH": "not in telemetry",
     "SD":    "not in telemetry",
-    "PYRO1": "not in telemetry",
-    "PYRO2": "unused this flight",
+    "PYRO1": "unused this flight",
+    "PYRO2": "not in telemetry",
     "BATT":  "no firmware use yet",
 }
 

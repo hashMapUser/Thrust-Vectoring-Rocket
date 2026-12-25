@@ -83,7 +83,7 @@ For each scenario:
 - [ ] Airframe inspected: fins/gimbal mount secure, no cracks.
 - [ ] Gimbal moves freely through full travel; linkages tight; no binding.
 - [ ] Chute packed, shock cord attached at both ends, protector in place.
-- [ ] Ejection charge loaded and the e-match connected, **with SW401 OPEN**.
+- [ ] Ejection charge loaded and the e-match connected **to PYRO2** (the main chute channel; nothing on PYRO1), **with SW401 OPEN**.
 - [ ] Motor installed and retained. **No igniter yet.**
 - [ ] Battery connected, power on:
   - [ ] **White LED blinking** — the flight firmware is running.
@@ -100,7 +100,7 @@ For each scenario:
 - [ ] **Close SW401 (arm).** Listen:
   - [ ] **Rapid double chirp every second**: armed, e-match continuity OK. Go.
   - **Rapid triple chirp**: e-match OPEN. Open SW401, fix the connection, re-arm.
-  - **Three long tones, repeating**: the computer is NOT flyable. It has aborted (an IMU fault) or it believes it has already launched, so it won't arm and the chute won't fire. Open SW401 and power-cycle with SW401 open, then re-arm. If it comes back, no-go.
+  - **Three long tones, repeating**: the computer is NOT flyable. It has aborted (an IMU fault) or it believes it has already launched. It shuts the pyros off, but **treat the charge as live and keep clear**. Open SW401 and power-cycle with SW401 open, then re-arm. If it comes back, no-go.
   - **Silent**: no pyro power. Check the battery and the switch.
 - [ ] Stand clear and keep the rocket still for ~3 s after arming. In that time:
   - the launch ground reference is captured;
@@ -134,5 +134,6 @@ For each scenario:
 | Fast red blink at boot | IMU failed to start — no-go |
 | Rapid double chirp / 1 s | Armed, e-match continuity OK |
 | Rapid triple chirp / 1 s | Armed, e-match **OPEN** |
-| Three long tones, repeating | **Not flyable** (aborted, or a false liftoff). No-go |
+| Three long tones, repeating | **Not flyable** (aborted, or a false liftoff). No-go. The cause is saved: plug in USB and open a serial monitor to read it (`E` repeats it, `e` clears it) |
+| Solid red LED, white blinking | A fault happened since power-up. No-go, same as the three long tones |
 | 1 Hz continuous beep | Landed, log written |

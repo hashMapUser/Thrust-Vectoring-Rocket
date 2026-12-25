@@ -78,6 +78,14 @@ void pyro_clear_fired(PyroState *pyro) {
 }
 
 bool pyro_check_continuity(uint8_t sense_pin, float pack_v) {
+    if (pack_v < PYRO_CONT_MIN_PACK_V) return false;   // no pyro power: nothing to measure
+
+    // Pull-down, so a pin that has lost its divider reads 0 V = OPEN. As a
+    // plain INPUT it floated to ~2 V and passed with nothing connected
+    // (PYRO1, 2026-12-24). ~100K beside the 5.1K, so a good channel
+    // reads only a few percent low.
+    pinMode(sense_pin, INPUT_PULLDOWN);
+    delayMicroseconds(1000);
     uint32_t acc = 0;
     for (int i = 0; i < 16; i++) {
         acc += analogRead(sense_pin);
@@ -93,7 +101,7 @@ void pyro_fire_drogue(PyroState *pyro) {
     if (!pyro->drogue_armed) { Serial.println("[PYRO] Drogue fire blocked — not armed"); return; }
     if (pyro->drogue_fired)  { Serial.println("[PYRO] Drogue already fired"); return; }
 
-    PYRO_PIN_FIRE(PIN_PYRO2_FIRE);
+    PYRO_PIN_FIRE(PIN_AUX_FIRE);
     pyro->drogue_firing        = true;
     pyro->drogue_fire_start_ms = millis();
     pyro->drogue_fired         = true;
@@ -112,7 +120,7 @@ void pyro_fire_main(PyroState *pyro, float altitude_m) {
         return;
     }
 
-    PYRO_PIN_FIRE(PIN_PYRO1_FIRE);
+    PYRO_PIN_FIRE(PIN_MAIN_FIRE);
     pyro->main_firing        = true;
     pyro->main_fire_start_ms = millis();
     pyro->main_fired         = true;
@@ -125,14 +133,14 @@ void pyro_update(PyroState *pyro) {
 
     if (pyro->drogue_firing &&
         (now - pyro->drogue_fire_start_ms) >= PYRO_FIRE_DURATION_MS) {
-        digitalWrite(PIN_PYRO2_FIRE, LOW);
+        digitalWrite(PIN_AUX_FIRE, LOW);
         pyro->drogue_firing = false;
         Serial.println("[PYRO] Drogue pulse complete");
     }
 
     if (pyro->main_firing &&
         (now - pyro->main_fire_start_ms) >= PYRO_FIRE_DURATION_MS) {
-        digitalWrite(PIN_PYRO1_FIRE, LOW);
+        digitalWrite(PIN_MAIN_FIRE, LOW);
         pyro->main_firing = false;
         Serial.println("[PYRO] Main pulse complete");
     }

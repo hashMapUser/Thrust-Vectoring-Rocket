@@ -79,6 +79,7 @@ void fsm_init(FlightSM *fsm) {
     fsm->tvc_enabled             = false;
     fsm->launch_armed            = false;
     fsm->launch_seen             = false;
+    fsm->liftoff_by_climb        = false;
     fsm->axial_accel_g           = 1.0f;   // at rest on the rail
     fsm->burnout_since_ms        = 0;
     fsm->last_update_ms          = millis();
@@ -237,6 +238,7 @@ void fsm_update(FlightSM *fsm,
 #endif
 
             if (climb_detected(fsm, baro_alt_m, dt_ms, now)) {
+                fsm->liftoff_by_climb = true;
                 liftoff(fsm, now, "climb backstop (baro rose 8 m).");
                 break;
             }

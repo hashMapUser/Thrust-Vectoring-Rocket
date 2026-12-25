@@ -8,7 +8,8 @@
 // PYRO CONFIG
 // --------------------------------------------------------
 
-// This flight: PIN_PYRO1_FIRE = main chute. PIN_PYRO2_FIRE unused.
+// Main chute = PIN_MAIN_FIRE, "drogue" (unused this flight) = PIN_AUX_FIRE;
+// board_pins.h says which channel each one is.
 
 // Fire pulse duration [ms].
 // 150 ms is ample for ignition; shorter pulse limits contact energy if match fails open.
@@ -50,6 +51,7 @@
 // Scale against the measured pack voltage instead.
 #define PYRO_CONT_DIVIDER_RATIO  0.2537f
 #define PYRO_CONT_FRACTION       0.50f   // fraction of expected value = present
+#define PYRO_CONT_MIN_PACK_V     3.0f    // below this there is no pyro power, and the check reports OPEN
 
 // --------------------------------------------------------
 // PYRO STATE

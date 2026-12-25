@@ -385,6 +385,11 @@ bool lsm6dsox_init() {
     return true;
 }
 
+void lsm6dsox_probe(uint8_t *who, uint8_t *ctrl1) {
+    *who   = LSM6DSOX_CHIP_ID;
+    *ctrl1 = LSM6DSOX_XL_833HZ_16G;
+}
+
 bool lsm6dsox_calibrate_gyro(GyroBias *bias, void (*keepalive)()) {
     (void)keepalive;
     bias->x = bias->y = bias->z = 0.0f;

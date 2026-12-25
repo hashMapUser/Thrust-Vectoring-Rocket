@@ -201,6 +201,9 @@ typedef struct {
     // edge — tells the logger the flash log must not be recycled.
     bool     launch_seen;
 
+    // Which detector called liftoff: true = G2b climb, false = accel.
+    bool     liftoff_by_climb;
+
     // G2 — low-pass filtered accel_up_g, the signal launch and burnout
     // detection use.
     float    axial_accel_g;
